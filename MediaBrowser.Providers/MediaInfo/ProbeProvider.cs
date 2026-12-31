@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Lyrics;
 using MediaBrowser.Controller.MediaEncoding;
@@ -326,7 +327,13 @@ namespace MediaBrowser.Providers.MediaInfo
 
             if (item.IsShortcut)
             {
+                var previousPath = item.ShortcutPath;
                 FetchShortcutInfo(item);
+                if (FederationMediaSource.IsReplaced(previousPath, item.ShortcutPath))
+                {
+                    // The stored streams describe the old file. Copy the options, they are shared by the whole scan.
+                    options = new MetadataRefreshOptions(options) { EnableRemoteContentProbe = true };
+                }
             }
 
             return _videoProber.ProbeVideo(item, options, cancellationToken);

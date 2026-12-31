@@ -19,6 +19,7 @@ using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Devices;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.Dlna;
@@ -124,6 +125,7 @@ public class MediaInfoHelper
                 foreach (var mediaSource in mediaSourcesClone)
                 {
                     RewritePublishedLiveStreamPath(mediaSource, request);
+                    FederationMediaSource.HideFromClient(mediaSource);
                 }
 
                 result.MediaSources = mediaSourcesClone;

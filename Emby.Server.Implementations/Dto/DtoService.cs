@@ -17,6 +17,7 @@ using MediaBrowser.Controller.Drawing;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.LiveTv;
 using MediaBrowser.Controller.Playlists;
@@ -408,6 +409,10 @@ namespace Emby.Server.Implementations.Dto
                 && options.ContainsField(ItemFields.MediaSources))
             {
                 dto.MediaSources = _mediaSourceManager.GetStaticMediaSources(item, true, user).ToArray();
+                foreach (var source in dto.MediaSources)
+                {
+                    FederationMediaSource.HideFromClient(source);
+                }
 
                 NormalizeMediaSourceContainers(dto);
             }
