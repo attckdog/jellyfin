@@ -1,0 +1,101 @@
+name: Federation release
+
+on:
+  push:
+    tags:
+      - 'federation-*'
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/jellyfin-federation
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+
+jobs:
+  release:
+    if: github.repository_owner != 'jellyfin'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: jellyfin
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/jellyfin-web
+          ref: federation
+          path: jellyfin-web
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Build web client
+        working-directory: jellyfin-web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:production
+
+      - name: Test and build server
+        working-directory: jellyfin
+        run: |
+          dotnet test tests/Jellyfin.Server.Implementations.Tests -p:RunAnalyzersDuringBuild=false --filter "FullyQualifiedName~Federation"
+          for target in linux-x64 win-x64; do
+            dotnet publish Jellyfin.Server -c Release -r "$target" --self-contained -o "../out/$target" \
+              -p:DebugSymbols=false -p:DebugType=none -p:GenerateDocumentationFile=false -p:RunAnalyzersDuringBuild=false
+          done
+
+      - name: Build images
+        run: |
+          mkdir context
+          mv out/linux-x64 context/server
+          cp -r jellyfin-web/dist context/web
+          for target in official linuxserver; do
+            docker build --target "$target" -t "test:$target" -f jellyfin/deployment/federation/Dockerfile context
+          done
+
+      - name: Test images
+        run: jellyfin/deployment/federation/test-images.sh
+
+      - name: Package Windows
+        run: |
+          version="${GITHUB_REF_NAME#federation-}"
+          mkdir -p "windows"
+          cp jellyfin/deployment/federation/windows/* windows/
+          cp jellyfin/LICENSE windows/
+          mv out/win-x64 windows/server
+          cp -r jellyfin-web/dist windows/server/jellyfin-web
+          sed -i 's/\r*$/\r/' windows/*.cmd windows/*.ps1 windows/*.txt
+          (cd windows && zip -qr "../jellyfin-federation_${version}_windows-x64.zip" .)
+
+      - name: Publish images
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#federation-}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in latest "$version"; do
+            docker tag test:official "$IMAGE:$tag" && docker push -q "$IMAGE:$tag"
+          done
+          for tag in linuxserver "linuxserver-$version"; do
+            docker tag test:linuxserver "$IMAGE:$tag" && docker push -q "$IMAGE:$tag"
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" ./*_windows-x64.zip -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Jellyfin with connected servers ${GITHUB_REF_NAME#federation-}" \
+            --notes "Installation: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/deployment/federation/README.md
+          Web client source: https://github.com/${GITHUB_REPOSITORY_OWNER}/jellyfin-web/commit/$(git -C jellyfin-web rev-parse HEAD)"
