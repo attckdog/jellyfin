@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -20,6 +21,7 @@ using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.MediaSegments;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -220,6 +222,74 @@ public sealed class FederationManagerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(5, false)]
+    [InlineData(20, true)]
+    public async Task Sync_PartOfTheMoviesDisappears_OnlyKeepsManyTheFirstTime(int lost, bool isKept)
+    {
+        var movies = Enumerable.Range(1, 40).Select(i => Movie("Film " + i, i.ToString(CultureInfo.InvariantCulture) + "00")).ToArray();
+        _catalog["alice/Movie"] = movies;
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+
+        _catalog["alice/Movie"] = movies[lost..];
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        var alice = manager.GetPeers().Single(i => i.Id.Equals(_alice));
+        Assert.Equal(isKept ? 40 : 40 - lost, alice.ItemCount);
+        Assert.Equal(isKept, alice.LastError?.Contains(lost.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) ?? false);
+
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        alice = manager.GetPeers().Single(i => i.Id.Equals(_alice));
+        Assert.Equal(40 - lost, alice.ItemCount);
+        Assert.Null(alice.LastError);
+    }
+
+    [Fact]
+    public async Task Sync_MoviesGetNewIds_UpdatesThemRightAway()
+    {
+        _catalog["alice/Movie"] = Enumerable.Range(1, 20).Select(i => Movie("Film " + i, i.ToString(CultureInfo.InvariantCulture) + "00")).ToArray();
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+
+        foreach (var movie in _catalog["alice/Movie"])
+        {
+            movie.Id = Guid.NewGuid();
+        }
+
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        var alice = manager.GetPeers().Single(i => i.Id.Equals(_alice));
+        Assert.Null(alice.LastError);
+        Assert.Equal(20, alice.ItemCount);
+        Assert.Contains(_catalog["alice/Movie"][0].Id, manager.GetSyncReport(_alice, null, null, null, 0, 50)!.Items.Select(i => i.Id));
+    }
+
+    [Fact]
+    public async Task NeedsSegments_OnlyUntilTheServerAnswered()
+    {
+        var remoteId = Guid.NewGuid();
+        var item = new Movie { ProviderIds = Ids(FederationMediaSource.ProviderKey, _alice.ToString("N") + "-" + remoteId.ToString("N")) };
+        using (var manager = CreateManager())
+        {
+            Assert.False(manager.NeedsSegments(new Movie { ProviderIds = Ids("Tmdb", "1") }));
+            _offline = true;
+            Assert.Null(await manager.GetSegmentsAsync(_alice, remoteId, CancellationToken.None));
+            Assert.True(manager.NeedsSegments(item));
+        }
+
+        _offline = false;
+        using (var manager = CreateManager())
+        {
+            Assert.Empty((await manager.GetSegmentsAsync(_alice, remoteId, CancellationToken.None))!);
+            Assert.False(manager.NeedsSegments(item));
+            manager.SaveLoadedSegments();
+        }
+
+        using (var manager = CreateManager())
+        {
+            Assert.False(manager.NeedsSegments(item));
+        }
+    }
+
     [Fact]
     public async Task Sync_LibrariesDisappearWhileOneIsExcluded_KeepsItemsTheFirstTime()
     {
@@ -357,6 +427,11 @@ public sealed class FederationManagerTests : IDisposable
             if (owner._offline)
             {
                 throw new HttpRequestException("Offline");
+            }
+
+            if (request.RequestUri.AbsolutePath.StartsWith("/MediaSegments/", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage { Content = JsonContent.Create(new QueryResult<MediaSegmentDto>([]), options: JsonDefaults.Options) });
             }
 
             if (owner._aliceRejectsLogin && request.RequestUri!.Host == "alice")

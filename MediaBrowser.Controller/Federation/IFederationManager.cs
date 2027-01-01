@@ -104,6 +104,18 @@ public interface IFederationManager
     Task<FederationItemSource?> GetItemSourceAsync(BaseItem item, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Checks whether the segments of a shared item were never requested from its server.
+    /// </summary>
+    /// <param name="item">The item.</param>
+    /// <returns><c>true</c> if the item is shared and its segments are not known yet.</returns>
+    bool NeedsSegments(BaseItem item);
+
+    /// <summary>
+    /// Remembers for which items the segments were received, so that they are not requested after every scan.
+    /// </summary>
+    void SaveLoadedSegments();
+
+    /// <summary>
     /// Gets the preview thumbnails that the connected server has for a shared item.
     /// </summary>
     /// <param name="item">The item.</param>

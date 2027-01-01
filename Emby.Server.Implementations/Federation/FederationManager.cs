@@ -43,6 +43,8 @@ public sealed class FederationManager : IFederationManager, IDisposable
     private const int PeoplePageSize = 100;
     private const string DetailFields = "ProviderIds,Overview,Genres,OriginalTitle,Taglines,Studios,Etag";
     private const int MaxHistory = 20;
+    private const int MinSuspiciousLoss = 10;
+    private const int SubtitleCheckDays = 7;
     private const int MaxDownloadBytes = 10 * 1024 * 1024;
     private static readonly TimeSpan _downloadTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan _statusTimeout = TimeSpan.FromSeconds(5);
@@ -60,6 +62,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
     private readonly Lock _stateLock = new();
     private readonly Lock _reportLock = new();
     private readonly ConcurrentDictionary<Guid, Dictionary<Guid, SharedTrickplay>> _trickplay = new();
+    private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, bool>> _loadedSegments = new();
     private readonly ConcurrentDictionary<Guid, DateTime> _offlineUntil = new();
     private readonly ConcurrentDictionary<Guid, (bool IsOnline, DateTime Expires)> _status = new();
     private FederationState? _state;
@@ -203,6 +206,8 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 Directory.Delete(root, true);
             }
 
+            _loadedSegments.TryRemove(peerId, out _);
+            _trickplay.TryRemove(peerId, out _);
             RemoveStaleItems(root);
         }
         finally
@@ -276,7 +281,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                     // Keep what is there, the peer may just be offline. Whatever it sent must not stop the other peers.
                     _logger.LogError(ex, "Could not synchronize {Peer}", peer.Name);
                     isLoginExpired = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized };
-                    wasEmpty |= ex is EmptyCatalogException;
+                    wasEmpty |= ex is CatalogShrunkException;
                     error = isLoginExpired ? "The login is no longer valid." : ex.Message;
 
                     // Otherwise the next peers would add what this one still provides
@@ -380,6 +385,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
             }
 
             var result = await response.Content.ReadFromJsonAsync<QueryResult<MediaSegmentDto>>(JsonDefaults.Options, timeout.Token).ConfigureAwait(false);
+            GetLoadedSegments(peerId)[itemId] = true;
             return result?.Items;
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException
@@ -394,6 +400,32 @@ public sealed class FederationManager : IFederationManager, IDisposable
             return null;
         }
     }
+
+    /// <inheritdoc />
+    public bool NeedsSegments(BaseItem item)
+        => item is not Video { PrimaryVersionId: not null }
+            && FederationMediaSource.TryGetRemoteId(item, out var peerId, out var remoteId)
+            && FindPeer(peerId) is not null
+            && !GetLoadedSegments(peerId).ContainsKey(remoteId);
+
+    /// <inheritdoc />
+    public void SaveLoadedSegments()
+    {
+        foreach (var (peerId, items) in _loadedSegments)
+        {
+            if (FindPeer(peerId) is not null)
+            {
+                SaveJson(GetSegmentsPath(peerId), items.Keys.ToList());
+            }
+        }
+    }
+
+    private string GetSegmentsPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "segments.json");
+
+    private ConcurrentDictionary<Guid, bool> GetLoadedSegments(Guid peerId)
+        => _loadedSegments.GetOrAdd(
+            peerId,
+            id => new ConcurrentDictionary<Guid, bool>((LoadJson<List<Guid>>(GetSegmentsPath(id)) ?? []).Distinct().Select(i => KeyValuePair.Create(i, true))));
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<FederationLibrary>?> GetLibrariesAsync(Guid peerId, CancellationToken cancellationToken)
@@ -663,13 +695,18 @@ public sealed class FederationManager : IFederationManager, IDisposable
         var seasons = await GetItemsAsync(peer, libraries, "Season", "ProviderIds", cancellationToken).ConfigureAwait(false);
         var episodes = await GetItemsAsync(peer, libraries, "Episode", DetailFields + ",MediaSources,Trickplay", cancellationToken).ConfigureAwait(false);
 
-        // An emptied or broken database looks the same as sharing nothing, so do not remove everything right away
+        // A broken database or drive looks the same as no longer sharing something, so do not remove a lot right away
         var isSameSelection = excludedLibraries.ToHashSet().SetEquals(peer.SyncedExcludedLibraryIds);
-        var lostMovies = movies.Count == 0 && peer.LastSyncSummary?.MovieCount > 0;
-        var lostShows = (episodes.Count == 0 || series.Count == 0) && peer.LastSyncSummary?.EpisodeCount > 0;
-        if ((lostMovies || lostShows) && isSameSelection && !peer.WasEmpty)
+        if (isSameSelection && !peer.WasEmpty)
         {
-            throw new EmptyCatalogException();
+            var available = LoadReport(peer.Id).Where(i => i.SkipReason is null).ToList();
+            var seriesIds = series.Select(i => i.Id).ToHashSet();
+            var lostMovies = GetSuspiciousLoss(available, BaseItemKind.Movie, movies);
+            var lostEpisodes = GetSuspiciousLoss(available, BaseItemKind.Episode, episodes.Where(i => i.SeriesId is Guid id && seriesIds.Contains(id)));
+            if (lostMovies + lostEpisodes > 0)
+            {
+                throw new CatalogShrunkException(lostMovies + lostEpisodes);
+            }
         }
 
         await AddPeopleAsync(peer, [.. movies, .. series, .. episodes], cancellationToken).ConfigureAwait(false);
@@ -818,6 +855,25 @@ public sealed class FederationManager : IFederationManager, IDisposable
         SaveJson(GetKeysPath(peer.Id), added);
 
         return (mirror, report);
+    }
+
+    /// <summary>
+    /// Counts the available items that are gone, if these are all or so many that it does not look intended.
+    /// </summary>
+    private static int GetSuspiciousLoss(List<FederationSyncItem> available, BaseItemKind type, IEnumerable<BaseItemDto> current)
+    {
+        // Moving files changes the ids, but the title stays
+        static (string?, int?, int?) GetTitle(FederationSyncItem item)
+            => item.Type == BaseItemKind.Movie
+                ? (item.Name, item.ProductionYear, null)
+                : (item.SeriesName, item.ParentIndexNumber, item.IndexNumber);
+
+        var previous = available.Where(i => i.Type == type).ToList();
+        var items = current.Select(i => CreateReportItem(i, type)).ToList();
+        var ids = items.Select(i => i.Id).ToHashSet();
+        var titles = items.Select(GetTitle).ToHashSet();
+        var lost = previous.Count(i => !ids.Contains(i.Id) && !titles.Contains(GetTitle(i)));
+        return lost == previous.Count || (lost >= MinSuspiciousLoss && lost * 4 >= previous.Count) ? lost : 0;
     }
 
     private async Task<List<FederationLibrary>> FetchLibrariesAsync(FederationPeer peer, CancellationToken cancellationToken)
@@ -985,6 +1041,8 @@ public sealed class FederationManager : IFederationManager, IDisposable
             return;
         }
 
+        // Nothing tells when only the text of a subtitle was corrected, so look again once a week, on different days
+        var week = ((DateTime.UtcNow.Ticks / TimeSpan.TicksPerDay) + item.Id.ToByteArray()[0]) / SubtitleCheckDays;
         foreach (var (stream, format, fileName) in FederationSubtitles.GetFiles(Path.GetFileNameWithoutExtension(videoPath), source.MediaStreams))
         {
             var url = string.Format(
@@ -996,7 +1054,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 format);
             mirror.AddFile(
                 Path.Combine(Path.GetDirectoryName(videoPath)!, fileName),
-                string.Format(CultureInfo.InvariantCulture, "{0}/{1}", source.ETag, stream.Index),
+                string.Format(CultureInfo.InvariantCulture, "{0}/{1}/{2}/{3}", source.ETag, stream.Index, item.Etag, week),
                 async token => await DownloadAsync(peer, url, null, token).ConfigureAwait(false) is { } content && FederationSubtitles.IsValid(content, format)
                     ? content
                     : null);
@@ -1220,8 +1278,8 @@ public sealed class FederationManager : IFederationManager, IDisposable
     /// </summary>
     private sealed record KnownCopy(string? Path, string? Server);
 
-    private sealed class EmptyCatalogException()
-        : Exception("The server suddenly shares no movies or no shows anymore. If that is still the case at the next sync, they are removed here as well.");
+    private sealed class CatalogShrunkException(int count)
+        : Exception(string.Format(CultureInfo.InvariantCulture, "Titles that suddenly disappeared from the server: {0}. If they are still gone at the next sync, they are removed here as well.", count));
 
     private sealed class LoginResult
     {

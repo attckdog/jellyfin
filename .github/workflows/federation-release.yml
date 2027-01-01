@@ -44,12 +44,13 @@ jobs:
         working-directory: jellyfin-web
         run: |
           npm ci --no-audit --no-fund
+          npm test
           npm run build:production
 
       - name: Test and build server
         working-directory: jellyfin
         run: |
-          dotnet test tests/Jellyfin.Server.Implementations.Tests -p:RunAnalyzersDuringBuild=false --filter "FullyQualifiedName~Federation"
+          dotnet test Jellyfin.sln -p:RunAnalyzersDuringBuild=false
           for target in linux-x64 win-x64; do
             dotnet publish Jellyfin.Server -c Release -r "$target" --self-contained -o "../out/$target" \
               -p:DebugSymbols=false -p:DebugType=none -p:GenerateDocumentationFile=false -p:RunAnalyzersDuringBuild=false
