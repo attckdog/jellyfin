@@ -654,7 +654,11 @@ public class ItemPersistenceService : IItemPersistenceService
 
                 if (video.LocalAlternateVersions.Length > 0)
                 {
-                    var pathsToResolve = video.LocalAlternateVersions.Where(p => !string.IsNullOrEmpty(p)).ToList();
+                    // Paths below the data folder are stored in their virtual form
+                    var pathsToResolve = video.LocalAlternateVersions
+                        .Where(p => !string.IsNullOrEmpty(p))
+                        .Select(p => _appHost.ReverseVirtualPath(p) ?? p)
+                        .ToList();
                     if (pathsToResolve.Count > 0)
                     {
                         var pathToIdMap = context.BaseItems

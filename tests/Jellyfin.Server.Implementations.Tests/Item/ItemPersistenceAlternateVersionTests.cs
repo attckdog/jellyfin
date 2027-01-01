@@ -53,8 +53,8 @@ public sealed class ItemPersistenceAlternateVersionTests : SqliteDbTestFixture
 
         // Paths round-trip through the host's virtual path mapping on the way in and out.
         var appHost = new Mock<IServerApplicationHost>();
-        appHost.Setup(h => h.ReverseVirtualPath(It.IsAny<string>())).Returns((string p) => p);
-        appHost.Setup(h => h.ExpandVirtualPath(It.IsAny<string>())).Returns((string p) => p);
+        appHost.Setup(h => h.ReverseVirtualPath(It.IsAny<string>())).Returns((string p) => p.Replace("/data/", "%AppDataPath%/", StringComparison.Ordinal));
+        appHost.Setup(h => h.ExpandVirtualPath(It.IsAny<string>())).Returns((string p) => p.Replace("%AppDataPath%/", "/data/", StringComparison.Ordinal));
 
         _service = new ItemPersistenceService(
             CreateDbContextFactory(),
@@ -104,6 +104,22 @@ public sealed class ItemPersistenceAlternateVersionTests : SqliteDbTestFixture
             // Presentation-key grouping has to collapse it onto the primary as well.
             Assert.Equal(primaryId.ToString("N", CultureInfo.InvariantCulture), stored.PresentationUniqueKey);
         }
+    }
+
+    [Fact]
+    public void SaveItems_LocalAlternateVersionBelowDataFolder_IsLinked()
+    {
+        const string DataVersionPath = "/data/federation/Movie/Movie - 1080p.strm";
+        var primaryId = Guid.Parse("44444444-4444-4444-4444-444444444444");
+        var versionId = Guid.Parse("55555555-5555-5555-5555-555555555555");
+        _service.SaveItems([CreateMovie(versionId, DataVersionPath)], CancellationToken.None);
+
+        var primary = CreateMovie(primaryId, "/data/federation/Movie/Movie.strm");
+        primary.LocalAlternateVersions = [DataVersionPath];
+        _service.SaveItems([primary], CancellationToken.None);
+
+        using var ctx = CreateDbContext();
+        Assert.Equal(versionId, Assert.Single(ctx.LinkedChildren.Where(e => e.ParentId.Equals(primaryId))).ChildId);
     }
 
     [Fact]

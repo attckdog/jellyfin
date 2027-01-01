@@ -226,8 +226,9 @@ namespace MediaBrowser.Providers.MediaInfo
                     }
                 }
 
-                mediaAttachments = [];
-                chapters = [];
+                // Shortcuts are not probed again, so this information would be lost for good
+                mediaAttachments = video.IsShortcut ? _mediaSourceManager.GetMediaAttachments(video.Id) : [];
+                chapters = video.IsShortcut ? [.. _chapterManager.GetChapters(video.Id)] : [];
             }
 
             // Download and insert external streams before the streams from the file to preserve stream IDs on remote videos
