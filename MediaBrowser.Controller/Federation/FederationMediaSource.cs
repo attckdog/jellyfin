@@ -1,5 +1,7 @@
 using System;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
 
 namespace MediaBrowser.Controller.Federation;
@@ -18,6 +20,41 @@ public static class FederationMediaSource
     /// The route of the stream proxy.
     /// </summary>
     public const string StreamRoute = "/Federation/Stream/";
+
+    /// <summary>
+    /// The name of the provider that takes media segments from peers.
+    /// </summary>
+    public const string SegmentProviderName = "Connected servers";
+
+    /// <summary>
+    /// Gets where an item comes from.
+    /// </summary>
+    /// <param name="item">The item.</param>
+    /// <param name="peerId">The id of the peer.</param>
+    /// <param name="remoteId">The id of the item on the peer.</param>
+    /// <returns><c>true</c> if the item comes from a peer.</returns>
+    public static bool TryGetRemoteId(IHasProviderIds item, out Guid peerId, out Guid remoteId)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        peerId = default;
+        remoteId = default;
+        return item.TryGetProviderId(ProviderKey, out var value)
+            && value.Split('-') is [var peer, var remote]
+            && Guid.TryParseExact(peer, "N", out peerId)
+            && Guid.TryParseExact(remote, "N", out remoteId);
+    }
+
+    /// <summary>
+    /// Checks whether an item is streamed from a peer. This includes other versions of a movie, which have no marker.
+    /// </summary>
+    /// <param name="item">The item.</param>
+    /// <returns><c>true</c> if it is.</returns>
+    public static bool IsFederated(BaseItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        return item.HasProviderId(ProviderKey)
+            || (item is Video { IsShortcut: true } video && video.ShortcutPath?.Contains(StreamRoute, StringComparison.OrdinalIgnoreCase) == true);
+    }
 
     /// <summary>
     /// Checks whether a media source is streamed from a peer.

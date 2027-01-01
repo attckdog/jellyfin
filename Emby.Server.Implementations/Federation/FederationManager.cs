@@ -1,17 +1,21 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Mime;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Extensions.Json;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Net;
@@ -21,8 +25,10 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaSegments;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Logging;
 
@@ -34,17 +40,30 @@ namespace Emby.Server.Implementations.Federation;
 public sealed class FederationManager : IFederationManager, IDisposable
 {
     private const int PageSize = 500;
-    private const long MaxImageBytes = 10 * 1024 * 1024;
-    private static readonly string[] _matchProviders = ["Imdb", "Tmdb", "Tvdb"];
+    private const int PeoplePageSize = 100;
+    private const string DetailFields = "ProviderIds,Overview,Genres,OriginalTitle,Taglines,Studios,Etag";
+    private const int MaxHistory = 20;
+    private const int MaxDownloadBytes = 10 * 1024 * 1024;
+    private static readonly TimeSpan _downloadTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _statusTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan _statusLifetime = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan _offlineDelay = TimeSpan.FromMinutes(5);
+    private static readonly string[] _matchProviders = ["Imdb", "Tmdb", "Tvdb", "AniDB", "AniList"];
 
     private readonly IApplicationPaths _appPaths;
     private readonly IServerApplicationHost _appHost;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILibraryManager _libraryManager;
+    private readonly IActivityManager _activityManager;
     private readonly ILogger<FederationManager> _logger;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly Lock _stateLock = new();
+    private readonly Lock _reportLock = new();
+    private readonly ConcurrentDictionary<Guid, Dictionary<Guid, SharedTrickplay>> _trickplay = new();
+    private readonly ConcurrentDictionary<Guid, DateTime> _offlineUntil = new();
+    private readonly ConcurrentDictionary<Guid, (bool IsOnline, DateTime Expires)> _status = new();
     private FederationState? _state;
+    private Guid? _syncingPeerId;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FederationManager"/> class.
@@ -53,18 +72,21 @@ public sealed class FederationManager : IFederationManager, IDisposable
     /// <param name="appHost">The application host.</param>
     /// <param name="httpClientFactory">The http client factory.</param>
     /// <param name="libraryManager">The library manager.</param>
+    /// <param name="activityManager">The activity manager.</param>
     /// <param name="logger">The logger.</param>
     public FederationManager(
         IApplicationPaths appPaths,
         IServerApplicationHost appHost,
         IHttpClientFactory httpClientFactory,
         ILibraryManager libraryManager,
+        IActivityManager activityManager,
         ILogger<FederationManager> logger)
     {
         _appPaths = appPaths;
         _appHost = appHost;
         _httpClientFactory = httpClientFactory;
         _libraryManager = libraryManager;
+        _activityManager = activityManager;
         _logger = logger;
     }
 
@@ -136,6 +158,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 existing.UserId = peer.UserId;
                 existing.AccessToken = peer.AccessToken;
                 existing.LastError = null;
+                existing.IsLoginExpired = false;
                 peer = existing;
             }
 
@@ -197,7 +220,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
         ArgumentNullException.ThrowIfNull(progress);
 
         await _syncLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        var changed = false;
+        var mirrors = new List<FederationMirror>();
         try
         {
             List<FederationPeer> peers;
@@ -216,31 +239,81 @@ public sealed class FederationManager : IFederationManager, IDisposable
             {
                 var peer = peers[i];
                 string? error = null;
+                var accessToken = peer.AccessToken;
+                var excludedLibraries = peer.ExcludedLibraryIds;
+                var isLoginExpired = false;
+                var wasEmpty = false;
                 var count = peer.ItemCount;
+                var summary = peer.LastSyncSummary;
+                lock (_stateLock)
+                {
+                    _syncingPeerId = peer.Id;
+                }
+
                 try
                 {
-                    var mirror = await SyncPeerAsync(peer, known, cancellationToken).ConfigureAwait(false);
+                    wasEmpty = peer.WasEmpty;
+                    var (mirror, report) = await SyncPeerAsync(peer, excludedLibraries, known, mirrors, cancellationToken).ConfigureAwait(false);
                     if (mirror.Changed)
                     {
-                        changed = true;
                         RemoveStaleItems(GetPeerRoot(peer.Id));
                     }
 
+                    wasEmpty = false;
+                    SaveReport(peer.Id, report);
                     count = mirror.Count;
-                    _logger.LogInformation("Synchronized {Count} items from {Peer}", count, peer.Name);
+                    summary = Summarize(report, mirror.RemovedCount);
+                    _logger.LogInformation(
+                        "Synchronized {Count} items from {Peer}: {Added} added, {Removed} removed, {Skipped} skipped",
+                        count,
+                        peer.Name,
+                        summary.AddedCount,
+                        summary.RemovedCount,
+                        report.Count - count);
                 }
-                catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException or UnauthorizedAccessException
-                    || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    // Keep what is there, the peer may just be offline
+                    // Keep what is there, the peer may just be offline. Whatever it sent must not stop the other peers.
                     _logger.LogError(ex, "Could not synchronize {Peer}", peer.Name);
-                    error = ex.Message;
+                    isLoginExpired = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized };
+                    wasEmpty |= ex is EmptyCatalogException;
+                    error = isLoginExpired ? "The login is no longer valid." : ex.Message;
+
+                    // Otherwise the next peers would add what this one still provides
+                    AddKnown(known, LoadJson<List<string>>(GetKeysPath(peer.Id)) ?? [], peer.Name);
+                }
+
+                if (error is not null && !string.Equals(accessToken, peer.AccessToken, StringComparison.Ordinal))
+                {
+                    // The login was renewed in the meantime, so the error is about the old one
+                    continue;
+                }
+
+                if (isLoginExpired && !peer.IsLoginExpired)
+                {
+                    await _activityManager.CreateAsync(new ActivityLog("Renew the login of the connected server " + peer.Name, "FederationLoginExpired", Guid.Empty)
+                    {
+                        LogSeverity = LogLevel.Error,
+                        ShortOverview = "Its movies and shows cannot be played or updated until then."
+                    }).ConfigureAwait(false);
                 }
 
                 lock (_stateLock)
                 {
+                    var added = error is null ? summary?.AddedCount ?? 0 : 0;
+                    var removed = error is null ? summary?.RemovedCount ?? 0 : 0;
+                    if (added > 0 || removed > 0 || !string.Equals(error, peer.History.FirstOrDefault()?.Error, StringComparison.Ordinal))
+                    {
+                        var entry = new FederationHistoryEntry { DateUtc = DateTime.UtcNow, AddedCount = added, RemovedCount = removed, Error = error };
+                        peer.History = [entry, .. peer.History.Take(MaxHistory - 1)];
+                    }
+
+                    peer.IsLoginExpired = isLoginExpired;
+                    peer.WasEmpty = wasEmpty;
                     peer.LastError = error;
+                    peer.SyncedExcludedLibraryIds = error is null ? excludedLibraries : peer.SyncedExcludedLibraryIds;
                     peer.ItemCount = count;
+                    peer.LastSyncSummary = summary;
                     peer.LastSyncUtc = error is null ? DateTime.UtcNow : peer.LastSyncUtc;
                     SaveState(LoadState());
                 }
@@ -250,12 +323,216 @@ public sealed class FederationManager : IFederationManager, IDisposable
         }
         finally
         {
+            lock (_stateLock)
+            {
+                _syncingPeerId = null;
+            }
+
+            // Also after a failure or cancellation, because the next sync does not see what was already written as a change
+            if (mirrors.Exists(i => i.Changed))
+            {
+                _libraryManager.QueueLibraryScan();
+            }
+
             _syncLock.Release();
         }
+    }
 
-        if (changed)
+    /// <inheritdoc />
+    public QueryResult<FederationSyncItem>? GetSyncReport(Guid peerId, bool? isSkipped, bool? isNew, string? searchTerm, int startIndex, int limit)
+    {
+        if (FindPeer(peerId) is null)
         {
-            _libraryManager.QueueLibraryScan();
+            return null;
+        }
+
+        var items = LoadReport(peerId)
+            .Where(i => isSkipped is null || i.SkipReason.HasValue == isSkipped)
+            .Where(i => isNew is null || i.IsNew == isNew)
+            .Where(i => string.IsNullOrWhiteSpace(searchTerm)
+                || (i.Name?.Contains(searchTerm, StringComparison.CurrentCultureIgnoreCase) ?? false)
+                || (i.SeriesName?.Contains(searchTerm, StringComparison.CurrentCultureIgnoreCase) ?? false))
+            .ToList();
+
+        return new QueryResult<FederationSyncItem>(startIndex, items.Count, items.Skip(startIndex).Take(limit).ToList());
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<MediaSegmentDto>?> GetSegmentsAsync(Guid peerId, Guid itemId, CancellationToken cancellationToken)
+    {
+        var peer = FindPeer(peerId);
+
+        // This is called for every item, so do not wait for a timeout each time
+        if (peer is null || (_offlineUntil.TryGetValue(peerId, out var offlineUntil) && offlineUntil > DateTime.UtcNow))
+        {
+            return null;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_downloadTimeout);
+        try
+        {
+            using var request = CreateRequest(peer, HttpMethod.Get, string.Format(CultureInfo.InvariantCulture, "/MediaSegments/{0:N}", itemId));
+            using var response = await CreateClient().SendAsync(request, timeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var result = await response.Content.ReadFromJsonAsync<QueryResult<MediaSegmentDto>>(JsonDefaults.Options, timeout.Token).ConfigureAwait(false);
+            return result?.Items;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException
+            || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            _logger.LogWarning(ex, "Could not get the segments of {Item} from {Peer}", itemId, peer.Name);
+            if (ex is not JsonException)
+            {
+                _offlineUntil[peerId] = DateTime.UtcNow + _offlineDelay;
+            }
+
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<FederationLibrary>?> GetLibrariesAsync(Guid peerId, CancellationToken cancellationToken)
+        => FindPeer(peerId) is { } peer ? await FetchLibrariesAsync(peer, cancellationToken).ConfigureAwait(false) : null;
+
+    /// <inheritdoc />
+    public bool SetExcludedLibraries(Guid peerId, IReadOnlyList<Guid> libraryIds)
+        => UpdatePeer(peerId, peer => peer.ExcludedLibraryIds = [.. libraryIds.Distinct()]);
+
+    /// <inheritdoc />
+    public bool SetHidden(Guid peerId, Guid itemId, bool isHidden)
+        => UpdatePeer(peerId, peer =>
+        {
+            var others = peer.HiddenItemIds.Where(i => !i.Equals(itemId));
+            peer.HiddenItemIds = isHidden ? [.. others, itemId] : [.. others];
+        });
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<int, TrickplayInfoDto>? GetTrickplay(BaseItem item) => FindTrickplay(item, out _)?.Widths;
+
+    /// <inheritdoc />
+    public async Task<byte[]?> GetTrickplayTileAsync(BaseItem item, int width, int index, CancellationToken cancellationToken)
+    {
+        if (FindTrickplay(item, out var peer) is not { } trickplay || index < 0 || !trickplay.Widths.ContainsKey(width))
+        {
+            return null;
+        }
+
+        var path = string.Format(CultureInfo.InvariantCulture, "/Videos/{0:N}/Trickplay/{1}/{2}.jpg", trickplay.SourceId, width, index);
+        try
+        {
+            return await DownloadAsync(peer!, path, i => i == MediaTypeNames.Image.Jpeg, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException)
+        {
+            // Playback works without thumbnails
+            return null;
+        }
+    }
+
+    private SharedTrickplay? FindTrickplay(BaseItem item, out FederationPeer? peer)
+    {
+        peer = null;
+
+        // Other versions carry the same id, but can have another length
+        if (item is Video { PrimaryVersionId: not null }
+            || !FederationMediaSource.TryGetRemoteId(item, out var peerId, out var remoteId)
+            || (peer = FindPeer(peerId)) is null)
+        {
+            return null;
+        }
+
+        return _trickplay.GetOrAdd(peerId, id => LoadJson<Dictionary<Guid, SharedTrickplay>>(GetTrickplayPath(id)) ?? []).GetValueOrDefault(remoteId);
+    }
+
+    private string GetTrickplayPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "trickplay.json");
+
+    private void SaveTrickplay(Guid peerId, List<BaseItemDto> items)
+    {
+        var all = new Dictionary<Guid, SharedTrickplay>();
+        foreach (var item in items)
+        {
+            if (FederationMirror.GetMainSource(item)?.Id is not { } sourceId
+                || !Guid.TryParse(sourceId, out var id)
+                || item.Trickplay is null
+                || !item.Trickplay.TryGetValue(sourceId, out var widths))
+            {
+                continue;
+            }
+
+            // Clients divide by these
+            var valid = widths
+                .Where(i => i.Key > 0 && i.Value is { Width: > 0, Height: > 0, TileWidth: > 0, TileHeight: > 0, Interval: > 0, ThumbnailCount: > 0 })
+                .ToDictionary();
+            if (valid.Count > 0)
+            {
+                all[item.Id] = new SharedTrickplay(id, valid);
+            }
+        }
+
+        SaveJson(GetTrickplayPath(peerId), all);
+        _trickplay[peerId] = all;
+    }
+
+    /// <inheritdoc />
+    public async Task<FederationItemSource?> GetItemSourceAsync(BaseItem item, CancellationToken cancellationToken)
+    {
+        if (!FederationMediaSource.TryGetRemoteId(item, out var peerId, out _) || FindPeer(peerId) is not { } peer)
+        {
+            return null;
+        }
+
+        if (!_status.TryGetValue(peerId, out var status) || status.Expires < DateTime.UtcNow)
+        {
+            status = (await PingAsync(peer, cancellationToken).ConfigureAwait(false), DateTime.UtcNow + _statusLifetime);
+            _status[peerId] = status;
+        }
+
+        return new FederationItemSource { ServerName = peer.Name, IsOnline = status.IsOnline };
+    }
+
+    private async Task<bool> PingAsync(FederationPeer peer, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_statusTimeout);
+        try
+        {
+            using var request = CreateRequest(peer, HttpMethod.Get, "/System/Info/Public");
+            using var response = await CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception ex) when (ex is HttpRequestException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            return false;
+        }
+    }
+
+    private FederationPeer? FindPeer(Guid peerId)
+    {
+        lock (_stateLock)
+        {
+            return LoadState().Peers.Find(i => i.Id.Equals(peerId));
+        }
+    }
+
+    private bool UpdatePeer(Guid peerId, Action<FederationPeer> update)
+    {
+        lock (_stateLock)
+        {
+            var state = LoadState();
+            var peer = state.Peers.Find(i => i.Id.Equals(peerId));
+            if (peer is null)
+            {
+                return false;
+            }
+
+            update(peer);
+            SaveState(state);
+            return true;
         }
     }
 
@@ -314,98 +591,339 @@ public sealed class FederationManager : IFederationManager, IDisposable
     private static string EpisodeSuffix(int? season, int? episode)
         => string.Format(CultureInfo.InvariantCulture, "{0}x{1}", season ?? 0, episode);
 
-    private async Task<FederationMirror> SyncPeerAsync(FederationPeer peer, HashSet<string> known, CancellationToken cancellationToken)
+    private static bool IsFromAnotherServer(BaseItemDto item)
+        => item.ProviderIds is not null && item.ProviderIds.ContainsKey(FederationMediaSource.ProviderKey);
+
+    private static KnownCopy? FindKnown(Dictionary<string, KnownCopy> known, List<string> keys)
     {
+        foreach (var key in keys)
+        {
+            if (known.TryGetValue(key, out var copy))
+            {
+                return copy;
+            }
+        }
+
+        return null;
+    }
+
+    private static void AddKnown(Dictionary<string, KnownCopy> known, IEnumerable<string> keys, string server)
+    {
+        foreach (var key in keys)
+        {
+            known.TryAdd(key, new KnownCopy(null, server));
+        }
+    }
+
+    private static FederationSyncItem CreateReportItem(BaseItemDto item, BaseItemKind type) => new()
+    {
+        Id = item.Id,
+        SeriesId = item.SeriesId,
+        Type = type,
+        Name = item.Name,
+        ProductionYear = item.ProductionYear,
+        SeriesName = item.SeriesName,
+        ParentIndexNumber = item.ParentIndexNumber,
+        IndexNumber = item.IndexNumber
+    };
+
+    private static void SetKnown(FederationSyncItem entry, KnownCopy copy)
+    {
+        entry.SkipReason = copy.Server is null ? FederationSkipReason.AlreadyOwned : FederationSkipReason.OnOtherServer;
+        entry.ExistingPath = copy.Path;
+        entry.ExistingServer = copy.Server;
+    }
+
+    private static FederationSyncSummary Summarize(List<FederationSyncItem> report, int removedCount) => new()
+    {
+        MovieCount = report.Count(i => i.SkipReason is null && i.Type == BaseItemKind.Movie),
+        EpisodeCount = report.Count(i => i.SkipReason is null && i.Type == BaseItemKind.Episode),
+        AddedCount = report.Count(i => i.IsNew),
+        RemovedCount = removedCount,
+        SkippedCounts = report
+            .Where(i => i.SkipReason is not null)
+            .GroupBy(i => i.SkipReason!.Value)
+            .ToDictionary(i => i.Key.ToString(), i => i.Count())
+    };
+
+    private async Task<(FederationMirror Mirror, List<FederationSyncItem> Report)> SyncPeerAsync(
+        FederationPeer peer,
+        IReadOnlyList<Guid> excludedLibraries,
+        Dictionary<string, KnownCopy> known,
+        List<FederationMirror> mirrors,
+        CancellationToken cancellationToken)
+    {
+        var libraries = excludedLibraries.Count == 0
+            ? null
+            : (await FetchLibrariesAsync(peer, cancellationToken).ConfigureAwait(false)).Select(i => i.Id).Except(excludedLibraries).ToList();
+
         // Receive everything before touching the mirror, so that a failure never leaves it half updated
-        var movies = await GetItemsAsync(peer, "Movie", cancellationToken).ConfigureAwait(false);
-        var series = await GetItemsAsync(peer, "Series", cancellationToken).ConfigureAwait(false);
-        var episodes = await GetItemsAsync(peer, "Episode", cancellationToken).ConfigureAwait(false);
+        var movies = await GetItemsAsync(peer, libraries, "Movie", DetailFields + ",MediaSources,Trickplay", cancellationToken).ConfigureAwait(false);
+        var series = await GetItemsAsync(peer, libraries, "Series", DetailFields, cancellationToken).ConfigureAwait(false);
+        var seasons = await GetItemsAsync(peer, libraries, "Season", "ProviderIds", cancellationToken).ConfigureAwait(false);
+        var episodes = await GetItemsAsync(peer, libraries, "Episode", DetailFields + ",MediaSources,Trickplay", cancellationToken).ConfigureAwait(false);
+
+        // An emptied or broken database looks the same as sharing nothing, so do not remove everything right away
+        var isSameSelection = excludedLibraries.ToHashSet().SetEquals(peer.SyncedExcludedLibraryIds);
+        var lostMovies = movies.Count == 0 && peer.LastSyncSummary?.MovieCount > 0;
+        var lostShows = (episodes.Count == 0 || series.Count == 0) && peer.LastSyncSummary?.EpisodeCount > 0;
+        if ((lostMovies || lostShows) && isSameSelection && !peer.WasEmpty)
+        {
+            throw new EmptyCatalogException();
+        }
+
+        await AddPeopleAsync(peer, [.. movies, .. series, .. episodes], cancellationToken).ConfigureAwait(false);
+        SaveTrickplay(peer.Id, [.. movies, .. episodes]);
+        var hidden = peer.HiddenItemIds.ToHashSet();
 
         var localUrl = _appHost.GetApiUrlForLocalAccess(allowHttps: false);
-        string GetStreamUrl(BaseItemDto item)
+        string GetStreamUrl(BaseItemDto item, MediaSourceInfo? source)
         {
+            var id = Guid.TryParse(source?.Id, out var sourceId) ? sourceId : item.Id;
             string signature;
             lock (_stateLock)
             {
-                signature = Sign(LoadState(), peer.Id, item.Id);
+                signature = Sign(LoadState(), peer.Id, id);
             }
 
             // The version makes the scanner notice when the file was replaced on the peer
-            var version = item.MediaSources?.FirstOrDefault()?.ETag ?? string.Empty;
+            var version = source?.ETag ?? string.Empty;
             return string.Format(
                 CultureInfo.InvariantCulture,
                 "{0}{1}{2:N}/{3:N}?signature={4}&v={5}",
                 localUrl,
                 FederationMediaSource.StreamRoute,
                 peer.Id,
-                item.Id,
+                id,
                 signature,
                 Uri.EscapeDataString(version));
         }
 
         var mirror = new FederationMirror(GetPeerRoot(peer.Id), peer.Id, peer.Name, GetStreamUrl);
+        mirrors.Add(mirror);
         var added = new List<string>();
+        var report = new List<FederationSyncItem>(movies.Count + episodes.Count);
 
         foreach (var movie in movies)
         {
-            var keys = GetKeys("movie", movie.ProviderIds).ToList();
-            if (keys.Exists(known.Contains))
+            var entry = CreateReportItem(movie, BaseItemKind.Movie);
+            report.Add(entry);
+            if (IsFromAnotherServer(movie))
             {
+                entry.SkipReason = FederationSkipReason.NotOwnedByPeer;
+                continue;
+            }
+
+            if (hidden.Contains(movie.Id))
+            {
+                entry.SkipReason = FederationSkipReason.Hidden;
+                continue;
+            }
+
+            var keys = GetKeys("movie", movie.ProviderIds).ToList();
+            if (FindKnown(known, keys) is { } copy)
+            {
+                SetKnown(entry, copy);
                 continue;
             }
 
             added.AddRange(keys);
-            var folder = await mirror.AddMovieAsync(movie, cancellationToken).ConfigureAwait(false);
-            await SavePosterAsync(peer, movie, folder, cancellationToken).ConfigureAwait(false);
+            var file = await mirror.AddMovieAsync(movie, cancellationToken).ConfigureAwait(false);
+            entry.Path = file.Path;
+            entry.IsNew = file.IsNew;
+            AddImages(mirror, peer, movie, Path.GetDirectoryName(file.Path)!);
+            AddSubtitles(mirror, peer, movie, FederationMirror.GetMainSource(movie), file.Path);
+            foreach (var (path, source) in await mirror.AddVersionsAsync(movie, file.Path, cancellationToken).ConfigureAwait(false))
+            {
+                AddSubtitles(mirror, peer, movie, source, path);
+            }
         }
 
-        var seriesById = series.ToDictionary(i => i.Id);
+        var seriesById = series.Where(i => !IsFromAnotherServer(i)).ToDictionary(i => i.Id);
         var usedSeries = new HashSet<Guid>();
         foreach (var episode in episodes)
         {
+            var entry = CreateReportItem(episode, BaseItemKind.Episode);
+            report.Add(entry);
+            if (IsFromAnotherServer(episode))
+            {
+                entry.SkipReason = FederationSkipReason.NotOwnedByPeer;
+                continue;
+            }
+
             if (episode.SeriesId is not Guid seriesId || !seriesById.TryGetValue(seriesId, out var show))
             {
+                entry.SkipReason = FederationSkipReason.MissingSeries;
+                continue;
+            }
+
+            if (hidden.Contains(episode.Id) || hidden.Contains(seriesId))
+            {
+                entry.SkipReason = FederationSkipReason.Hidden;
+                continue;
+            }
+
+            if (episode.IndexNumber is null)
+            {
+                entry.SkipReason = FederationSkipReason.MissingEpisodeNumber;
                 continue;
             }
 
             var keys = GetKeys("episode", show.ProviderIds, EpisodeSuffix(episode.ParentIndexNumber, episode.IndexNumber)).ToList();
-            if (keys.Exists(known.Contains))
+            if (FindKnown(known, keys) is { } copy)
             {
+                SetKnown(entry, copy);
                 continue;
             }
 
             if (usedSeries.Add(seriesId))
             {
                 var folder = await mirror.AddSeriesAsync(show, cancellationToken).ConfigureAwait(false);
-                await SavePosterAsync(peer, show, folder, cancellationToken).ConfigureAwait(false);
+                AddImages(mirror, peer, show, folder);
             }
 
-            if (await mirror.AddEpisodeAsync(episode, cancellationToken).ConfigureAwait(false))
+            if (await mirror.AddEpisodeAsync(episode, cancellationToken).ConfigureAwait(false) is { } file)
             {
+                entry.Path = file.Path;
+                entry.IsNew = file.IsNew;
                 added.AddRange(keys);
+                AddImage(mirror, peer, episode, ImageType.Primary, Path.ChangeExtension(file.Path, null) + "-thumb.jpg", "format=Jpg&maxWidth=640&quality=85");
+                AddSubtitles(mirror, peer, episode, FederationMirror.GetMainSource(episode), file.Path);
+            }
+            else
+            {
+                entry.SkipReason = FederationSkipReason.DuplicateOnPeer;
             }
         }
 
+        // A show can have the same season twice, for example in two folders
+        var seasonFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var season in seasons)
+        {
+            if (season.SeriesId is Guid seriesId
+                && season.IndexNumber is int number
+                && mirror.GetSeasonFolder(seriesId, number) is { } folder
+                && seasonFolders.Add(folder))
+            {
+                await mirror.AddSeasonAsync(folder, season, cancellationToken).ConfigureAwait(false);
+                AddImage(mirror, peer, season, ImageType.Primary, Path.Combine(folder, "poster.jpg"), "format=Jpg&maxHeight=900&quality=90");
+            }
+        }
+
+        await mirror.DownloadFilesAsync(cancellationToken).ConfigureAwait(false);
         mirror.Prune();
 
         // Later peers skip what this one provides
-        known.UnionWith(added);
-        return mirror;
+        AddKnown(known, added, peer.Name);
+        SaveJson(GetKeysPath(peer.Id), added);
+
+        return (mirror, report);
     }
 
-    private async Task<List<BaseItemDto>> GetItemsAsync(FederationPeer peer, string type, CancellationToken cancellationToken)
+    private async Task<List<FederationLibrary>> FetchLibrariesAsync(FederationPeer peer, CancellationToken cancellationToken)
+    {
+        using var request = CreateRequest(peer, HttpMethod.Get, string.Format(CultureInfo.InvariantCulture, "/UserViews?userId={0:N}", peer.UserId));
+        using var response = await CreateClient().SendAsync(request, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        var views = await response.Content.ReadFromJsonAsync<QueryResult<BaseItemDto>>(JsonDefaults.Options, cancellationToken).ConfigureAwait(false)
+            ?? throw new JsonException("The server returned an empty response.");
+
+        // Libraries without a type have mixed content
+        return views.Items
+            .Where(i => i.CollectionType is null or CollectionType.movies or CollectionType.tvshows)
+            .Select(i => new FederationLibrary { Id = i.Id, Name = i.Name ?? string.Empty, IsExcluded = peer.ExcludedLibraryIds.Contains(i.Id) })
+            .ToList();
+    }
+
+    private async Task<List<BaseItemDto>> GetItemsAsync(FederationPeer peer, List<Guid>? libraries, string type, string fields, CancellationToken cancellationToken)
     {
         var items = new Dictionary<Guid, BaseItemDto>();
+        if (libraries is null)
+        {
+            await AddItemsAsync(items, peer, null, type, fields, cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var library in libraries ?? [])
+        {
+            await AddItemsAsync(items, peer, library, type, fields, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Ordering by id keeps generated names stable
+        return items.Values
+            .OrderBy(i => i.Id)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Adds the cast and crew, which is only requested for items that changed on the peer.
+    /// </summary>
+    private async Task AddPeopleAsync(FederationPeer peer, List<BaseItemDto> items, CancellationToken cancellationToken)
+    {
+        var path = Path.Combine(GetPeerRoot(peer.Id), "people.json");
+        var previous = LoadJson<Dictionary<Guid, CachedPeople>>(path) ?? [];
+        var current = new Dictionary<Guid, CachedPeople>(items.Count);
+        var missing = new Dictionary<Guid, BaseItemDto>();
+        foreach (var item in items.Where(i => !IsFromAnotherServer(i)))
+        {
+            if (item.Etag is not null && previous.TryGetValue(item.Id, out var cached) && string.Equals(cached.Etag, item.Etag, StringComparison.Ordinal))
+            {
+                current[item.Id] = cached;
+                item.People = [.. cached.People];
+            }
+            else
+            {
+                missing[item.Id] = item;
+            }
+        }
+
+        foreach (var chunk in missing.Values.Chunk(PeoplePageSize))
+        {
+            using var request = CreateRequest(
+                peer,
+                HttpMethod.Get,
+                string.Format(
+                    CultureInfo.InvariantCulture,
+                    "/Items?userId={0:N}&enableUserData=false&enableImages=false&fields=People&ids={1}",
+                    peer.UserId,
+                    string.Join(',', chunk.Select(i => i.Id.ToString("N", CultureInfo.InvariantCulture)))));
+            using var response = await CreateClient().SendAsync(request, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            var page = await response.Content.ReadFromJsonAsync<QueryResult<BaseItemDto>>(JsonDefaults.Options, cancellationToken).ConfigureAwait(false);
+            foreach (var result in page?.Items ?? [])
+            {
+                if (missing.TryGetValue(result.Id, out var item))
+                {
+                    var people = (result.People ?? []).Select(i => new BaseItemPerson { Name = i.Name, Role = i.Role, Type = i.Type }).ToArray();
+                    item.People = people;
+                    current[item.Id] = new CachedPeople(item.Etag ?? string.Empty, people);
+                }
+            }
+        }
+
+        if (missing.Count > 0 || current.Count != previous.Count)
+        {
+            SaveJson(path, current);
+        }
+    }
+
+    private async Task AddItemsAsync(Dictionary<Guid, BaseItemDto> items, FederationPeer peer, Guid? library, string type, string fields, CancellationToken cancellationToken)
+    {
         var start = 0;
         while (true)
         {
             var path = string.Format(
                 CultureInfo.InvariantCulture,
-                "/Items?userId={0:N}&includeItemTypes={1}&recursive=true&collapseBoxSetItems=false&excludeLocationTypes=Virtual&enableUserData=false&sortBy=SortName,DateCreated&fields=ProviderIds,Overview,Genres,OriginalTitle,MediaSources&startIndex={2}&limit={3}",
+                "/Items?userId={0:N}&includeItemTypes={1}&recursive=true&collapseBoxSetItems=false&excludeLocationTypes=Virtual&enableUserData=false&sortBy=SortName,DateCreated&fields={2}&startIndex={3}&limit={4}",
                 peer.UserId,
                 type,
+                fields,
                 start,
                 PageSize);
+            if (library is not null)
+            {
+                path += string.Format(CultureInfo.InvariantCulture, "&parentId={0:N}", library);
+            }
+
             using var request = CreateRequest(peer, HttpMethod.Get, path);
             using var response = await CreateClient().SendAsync(request, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
@@ -428,44 +946,87 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 throw new HttpRequestException("The server returned an incomplete list.");
             }
         }
-
-        // Skip what the peer itself gets from others. Ordering by id keeps generated names stable.
-        return items.Values
-            .Where(i => i.ProviderIds is null || !i.ProviderIds.ContainsKey(FederationMediaSource.ProviderKey))
-            .OrderBy(i => i.Id)
-            .ToList();
     }
 
-    private async Task SavePosterAsync(FederationPeer peer, BaseItemDto item, string folder, CancellationToken cancellationToken)
+    private void AddImages(FederationMirror mirror, FederationPeer peer, BaseItemDto item, string folder)
     {
-        var target = Path.Combine(folder, "poster.jpg");
-        if (File.Exists(target) || item.ImageTags is null || !item.ImageTags.ContainsKey(ImageType.Primary))
+        AddImage(mirror, peer, item, ImageType.Primary, Path.Combine(folder, "poster.jpg"), "format=Jpg&maxHeight=900&quality=90");
+        AddImage(mirror, peer, item, ImageType.Thumb, Path.Combine(folder, "landscape.jpg"), "format=Jpg&maxWidth=800&quality=85");
+        AddImage(mirror, peer, item, ImageType.Logo, Path.Combine(folder, "logo.png"), "format=Png&maxWidth=800");
+        AddImage(mirror, peer, item, ImageType.Backdrop, Path.Combine(folder, "backdrop.jpg"), "format=Jpg&maxWidth=1920&quality=80");
+    }
+
+    private void AddImage(FederationMirror mirror, FederationPeer peer, BaseItemDto item, ImageType type, string path, string format)
+    {
+        string? tag = null;
+        if (type == ImageType.Backdrop)
+        {
+            tag = item.BackdropImageTags?.FirstOrDefault();
+        }
+        else
+        {
+            item.ImageTags?.TryGetValue(type, out tag);
+        }
+
+        if (string.IsNullOrEmpty(tag))
         {
             return;
         }
 
+        var url = string.Format(CultureInfo.InvariantCulture, "/Items/{0:N}/Images/{1}?{2}", item.Id, type, format);
+        var contentType = type == ImageType.Logo ? "image/png" : "image/jpeg";
+        mirror.AddFile(path, tag, token => DownloadAsync(peer, url, i => i == contentType, token));
+    }
+
+    private void AddSubtitles(FederationMirror mirror, FederationPeer peer, BaseItemDto item, MediaSourceInfo? source, string videoPath)
+    {
+        if (source is null)
+        {
+            return;
+        }
+
+        foreach (var (stream, format, fileName) in FederationSubtitles.GetFiles(Path.GetFileNameWithoutExtension(videoPath), source.MediaStreams))
+        {
+            var url = string.Format(
+                CultureInfo.InvariantCulture,
+                "/Videos/{0:N}/{1}/Subtitles/{2}/Stream.{3}",
+                item.Id,
+                Uri.EscapeDataString(source.Id ?? string.Empty),
+                stream.Index,
+                format);
+            mirror.AddFile(
+                Path.Combine(Path.GetDirectoryName(videoPath)!, fileName),
+                string.Format(CultureInfo.InvariantCulture, "{0}/{1}", source.ETag, stream.Index),
+                async token => await DownloadAsync(peer, url, null, token).ConfigureAwait(false) is { } content && FederationSubtitles.IsValid(content, format)
+                    ? content
+                    : null);
+        }
+    }
+
+    private async Task<byte[]?> DownloadAsync(FederationPeer peer, string path, Func<string?, bool>? isExpectedType, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_downloadTimeout);
         try
         {
-            using var request = CreateRequest(
-                peer,
-                HttpMethod.Get,
-                string.Format(CultureInfo.InvariantCulture, "/Items/{0:N}/Images/Primary?format=Jpg&maxHeight=900&quality=90", item.Id));
-            using var response = await CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using var request = CreateRequest(peer, HttpMethod.Get, path);
+            using var response = await CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode
-                || response.Content.Headers.ContentType?.MediaType != "image/jpeg"
-                || response.Content.Headers.ContentLength > MaxImageBytes)
+                || (isExpectedType is not null && !isExpectedType(response.Content.Headers.ContentType?.MediaType))
+                || response.Content.Headers.ContentLength > MaxDownloadBytes)
             {
-                return;
+                _logger.LogDebug("Could not download {Path} from {Peer}: {Status}", path, peer.Name, response.StatusCode);
+                return null;
             }
 
-            await response.Content.LoadIntoBufferAsync(MaxImageBytes, cancellationToken).ConfigureAwait(false);
-            var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-            await File.WriteAllBytesAsync(target, bytes, cancellationToken).ConfigureAwait(false);
+            await response.Content.LoadIntoBufferAsync(MaxDownloadBytes, timeout.Token).ConfigureAwait(false);
+            return await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException
             || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            _logger.LogDebug(ex, "Could not download the poster of {Item} from {Peer}", item.Id, peer.Name);
+            _logger.LogDebug(ex, "Could not download {Path} from {Peer}", path, peer.Name);
+            throw new HttpRequestException("The server did not answer.", ex);
         }
     }
 
@@ -489,9 +1050,9 @@ public sealed class FederationManager : IFederationManager, IDisposable
         }
     }
 
-    private HashSet<string> GetLocalKeys()
+    private Dictionary<string, KnownCopy> GetLocalKeys()
     {
-        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var known = new Dictionary<string, KnownCopy>(StringComparer.OrdinalIgnoreCase);
         var items = _libraryManager.GetItemList(new InternalItemsQuery
         {
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
@@ -508,6 +1069,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 continue;
             }
 
+            var copy = new KnownCopy(item.Path, null);
             if (item is Episode episode)
             {
                 if (!seriesIds.TryGetValue(episode.SeriesId, out var ids))
@@ -518,16 +1080,24 @@ public sealed class FederationManager : IFederationManager, IDisposable
 
                 for (var number = episode.IndexNumber; number <= (episode.IndexNumberEnd ?? episode.IndexNumber); number++)
                 {
-                    known.UnionWith(GetKeys("episode", ids, EpisodeSuffix(episode.ParentIndexNumber, number)));
+                    AddKnown(GetKeys("episode", ids, EpisodeSuffix(episode.ParentIndexNumber, number)), copy);
                 }
             }
             else
             {
-                known.UnionWith(GetKeys("movie", item.ProviderIds));
+                AddKnown(GetKeys("movie", item.ProviderIds), copy);
             }
         }
 
         return known;
+
+        void AddKnown(IEnumerable<string> keys, KnownCopy copy)
+        {
+            foreach (var key in keys)
+            {
+                known.TryAdd(key, copy);
+            }
+        }
     }
 
     private HttpClient CreateClient() => _httpClientFactory.CreateClient(NamedClient.Default);
@@ -561,8 +1131,64 @@ public sealed class FederationManager : IFederationManager, IDisposable
         ShowsPath = Path.Combine(GetPeerRoot(peer.Id), "Shows"),
         LastSyncUtc = peer.LastSyncUtc,
         LastError = peer.LastError,
-        ItemCount = peer.ItemCount
+        ItemCount = peer.ItemCount,
+        IsSyncing = _syncingPeerId is { } syncingId && peer.Id.Equals(syncingId),
+        LastSyncSummary = peer.LastSyncSummary,
+        IsLoginExpired = peer.IsLoginExpired,
+        History = peer.History
     };
+
+    private string GetKeysPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "keys.json");
+
+    private T? LoadJson<T>(string path)
+        where T : class
+    {
+        try
+        {
+            return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllBytes(path), JsonDefaults.Options) : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException)
+        {
+            // Everything that is loaded here is created again by a sync
+            _logger.LogWarning(ex, "Could not read {Path}", path);
+            return null;
+        }
+    }
+
+    private static void SaveJson<T>(string path, T value)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(value, JsonDefaults.Options));
+        File.Move(temp, path, true);
+    }
+
+    private string GetReportPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "report.json");
+
+    private List<FederationSyncItem> LoadReport(Guid peerId)
+    {
+        var path = GetReportPath(peerId);
+        lock (_reportLock)
+        {
+            return LoadJson<List<FederationSyncItem>>(path) ?? [];
+        }
+    }
+
+    private void SaveReport(Guid peerId, List<FederationSyncItem> report)
+    {
+        var sorted = report
+            .OrderBy(i => i.Type == BaseItemKind.Movie ? 0 : 1)
+            .ThenBy(i => i.SeriesName, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(i => i.ParentIndexNumber)
+            .ThenBy(i => i.IndexNumber)
+            .ThenBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        var path = GetReportPath(peerId);
+        lock (_reportLock)
+        {
+            SaveJson(path, sorted);
+        }
+    }
 
     private FederationState LoadState()
     {
@@ -586,10 +1212,16 @@ public sealed class FederationManager : IFederationManager, IDisposable
 
     private void SaveState(FederationState state)
     {
-        var temp = StatePath + ".tmp";
-        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(state, JsonDefaults.Options));
-        File.Move(temp, StatePath, true);
+        SaveJson(StatePath, state);
     }
+
+    /// <summary>
+    /// A copy that makes the same item of a peer unnecessary: a local file, or an item of another peer.
+    /// </summary>
+    private sealed record KnownCopy(string? Path, string? Server);
+
+    private sealed class EmptyCatalogException()
+        : Exception("The server suddenly shares no movies or no shows anymore. If that is still the case at the next sync, they are removed here as well.");
 
     private sealed class LoginResult
     {

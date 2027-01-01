@@ -127,6 +127,7 @@ namespace Emby.Server.Implementations.Dto
 
         private readonly ITrickplayManager _trickplayManager;
         private readonly IChapterManager _chapterManager;
+        private readonly IFederationManager _federationManager;
 
         public DtoService(
             ILogger<DtoService> logger,
@@ -139,7 +140,8 @@ namespace Emby.Server.Implementations.Dto
             IMediaSourceManager mediaSourceManager,
             Lazy<ILiveTvManager> livetvManagerFactory,
             ITrickplayManager trickplayManager,
-            IChapterManager chapterManager)
+            IChapterManager chapterManager,
+            IFederationManager federationManager)
         {
             _logger = logger;
             _libraryManager = libraryManager;
@@ -152,6 +154,7 @@ namespace Emby.Server.Implementations.Dto
             _livetvManagerFactory = livetvManagerFactory;
             _trickplayManager = trickplayManager;
             _chapterManager = chapterManager;
+            _federationManager = federationManager;
         }
 
         private ILiveTvManager LivetvManager => _livetvManagerFactory.Value;
@@ -1459,6 +1462,11 @@ namespace Emby.Server.Implementations.Dto
                         mediaStream => mediaStream.Value.ToDictionary(
                             width => width.Key,
                             width => new TrickplayInfoDto(width.Value)));
+
+                    if (_federationManager.GetTrickplay(item) is { } shared)
+                    {
+                        dto.Trickplay[item.Id.ToString("N", CultureInfo.InvariantCulture)] = shared.ToDictionary();
+                    }
                 }
 
                 dto.ExtraType = video.ExtraType;

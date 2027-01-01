@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace MediaBrowser.Controller.Federation;
 
@@ -46,4 +47,24 @@ public class FederationPeerInfo
     /// Gets or sets the number of movies and episodes available from the peer.
     /// </summary>
     public int ItemCount { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the peer is being synchronized right now.
+    /// </summary>
+    public bool IsSyncing { get; set; }
+
+    /// <summary>
+    /// Gets or sets the totals of the last successful sync.
+    /// </summary>
+    public FederationSyncSummary? LastSyncSummary { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the peer no longer accepts the stored login.
+    /// </summary>
+    public bool IsLoginExpired { get; set; }
+
+    /// <summary>
+    /// Gets or sets the last syncs that changed something or failed, newest first.
+    /// </summary>
+    public IReadOnlyList<FederationHistoryEntry> History { get; set; } = [];
 }

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Jellyfin.Api.Attributes;
 using Jellyfin.Api.Extensions;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Trickplay;
 using MediaBrowser.Model;
@@ -25,18 +26,22 @@ public class TrickplayController : BaseJellyfinApiController
 {
     private readonly ILibraryManager _libraryManager;
     private readonly ITrickplayManager _trickplayManager;
+    private readonly IFederationManager _federationManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TrickplayController"/> class.
     /// </summary>
     /// <param name="libraryManager">Instance of <see cref="ILibraryManager"/>.</param>
     /// <param name="trickplayManager">Instance of <see cref="ITrickplayManager"/>.</param>
+    /// <param name="federationManager">Instance of <see cref="IFederationManager"/>.</param>
     public TrickplayController(
         ILibraryManager libraryManager,
-        ITrickplayManager trickplayManager)
+        ITrickplayManager trickplayManager,
+        IFederationManager federationManager)
     {
         _libraryManager = libraryManager;
         _trickplayManager = trickplayManager;
+        _federationManager = federationManager;
     }
 
     /// <summary>
@@ -90,6 +95,20 @@ public class TrickplayController : BaseJellyfinApiController
         if (item is null)
         {
             return NotFound();
+        }
+
+        if (_federationManager.GetTrickplay(item) is not null)
+        {
+            var tile = await _federationManager.GetTrickplayTileAsync(item, width, index, HttpContext.RequestAborted).ConfigureAwait(false);
+            if (tile is null)
+            {
+                return NotFound();
+            }
+
+            // Do not load it from the other server again each time someone seeks
+            Response.Headers.CacheControl = "private, max-age=3600";
+            Response.Headers.ContentDisposition = "attachment";
+            return File(tile, MediaTypeNames.Image.Jpeg);
         }
 
         var saveWithMedia = _libraryManager.GetLibraryOptions(item).SaveTrickplayWithMedia;

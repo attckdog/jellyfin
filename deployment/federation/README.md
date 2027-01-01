@@ -29,6 +29,12 @@ It updates an existing official 12.4 installation and saves a backup first.
 Your friend creates a regular user (not an administrator) with access to the libraries they want to share.
 Enter their address and that login under **Dashboard → Advanced → Connected servers**. Use https over the internet.
 
+The details button of a connected server shows what was synced, what was skipped and why. There you can also
+leave out libraries or hide single titles. Videos stay on your friend's server. Only link files, artwork and
+subtitles are stored on yours.
+
+If a friend is offline, their titles stay in your library and can be played again once the server is back.
+
 ## Making a release
 
 Push the `federation` branches of `jellyfin` and `jellyfin-web`, then push a tag such as `federation-12.4-1` to `jellyfin`.

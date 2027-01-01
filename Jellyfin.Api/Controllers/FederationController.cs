@@ -5,9 +5,13 @@ using System.Net.Http;
 using System.Net.Mime;
 using System.Threading.Tasks;
 using Jellyfin.Api.Attributes;
+using Jellyfin.Api.Extensions;
 using Jellyfin.Api.Models.FederationDtos;
 using MediaBrowser.Common.Api;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Federation;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -21,13 +25,16 @@ namespace Jellyfin.Api.Controllers;
 public class FederationController : BaseJellyfinApiController
 {
     private readonly IFederationManager _federationManager;
+    private readonly ILibraryManager _libraryManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FederationController"/> class.
     /// </summary>
     /// <param name="federationManager">Instance of the <see cref="IFederationManager"/> interface.</param>
-    public FederationController(IFederationManager federationManager)
+    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
+    public FederationController(IFederationManager federationManager, ILibraryManager libraryManager)
     {
+        _libraryManager = libraryManager;
         _federationManager = federationManager;
     }
 
@@ -93,6 +100,124 @@ public class FederationController : BaseJellyfinApiController
             : NotFound();
 
     /// <summary>
+    /// Gets what the last successful sync did with each movie and episode of a connected server.
+    /// </summary>
+    /// <param name="peerId">The id of the connected server.</param>
+    /// <param name="isSkipped">Optional. Only skipped or only available items.</param>
+    /// <param name="isNew">Optional. Only items that were or were not added by the last sync.</param>
+    /// <param name="searchTerm">Optional. Text in the name of the item or its show.</param>
+    /// <param name="startIndex">Optional. The index of the first item.</param>
+    /// <param name="limit">Optional. The maximum number of items.</param>
+    /// <response code="200">Items returned.</response>
+    /// <response code="404">Server not found.</response>
+    /// <returns>The items.</returns>
+    [HttpGet("Peers/{peerId}/SyncReport")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult<QueryResult<FederationSyncItem>> GetSyncReport(
+        [FromRoute, Required] Guid peerId,
+        [FromQuery] bool? isSkipped,
+        [FromQuery] bool? isNew,
+        [FromQuery] string? searchTerm,
+        [FromQuery, Range(0, int.MaxValue)] int startIndex = 0,
+        [FromQuery, Range(1, 1000)] int limit = 100)
+        => _federationManager.GetSyncReport(peerId, isSkipped, isNew, searchTerm, startIndex, limit) is { } report
+            ? report
+            : NotFound();
+
+    /// <summary>
+    /// Gets the movie and show libraries that a connected server shares.
+    /// </summary>
+    /// <param name="peerId">The id of the connected server.</param>
+    /// <response code="200">Libraries returned.</response>
+    /// <response code="404">Server not found.</response>
+    /// <response code="502">The server could not be reached.</response>
+    /// <returns>The libraries.</returns>
+    [HttpGet("Peers/{peerId}/Libraries")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status502BadGateway)]
+    public async Task<ActionResult<IEnumerable<FederationLibrary>>> GetLibraries([FromRoute, Required] Guid peerId)
+    {
+        try
+        {
+            return await _federationManager.GetLibrariesAsync(peerId, HttpContext.RequestAborted).ConfigureAwait(false) is { } libraries
+                ? Ok<FederationLibrary>(libraries)
+                : NotFound();
+        }
+        catch (HttpRequestException ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Sets the libraries of a connected server to leave out. The next sync applies the change.
+    /// </summary>
+    /// <param name="peerId">The id of the connected server.</param>
+    /// <param name="libraryIds">The ids of the libraries on that server.</param>
+    /// <response code="204">Libraries set.</response>
+    /// <response code="404">Server not found.</response>
+    /// <returns>A <see cref="NoContentResult"/> or <see cref="NotFoundResult"/>.</returns>
+    [HttpPost("Peers/{peerId}/ExcludedLibraries")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult SetExcludedLibraries([FromRoute, Required] Guid peerId, [FromBody, Required] IReadOnlyList<Guid> libraryIds)
+        => _federationManager.SetExcludedLibraries(peerId, libraryIds) ? NoContent() : NotFound();
+
+    /// <summary>
+    /// Hides a movie, show or episode of a connected server. The next sync applies the change.
+    /// </summary>
+    /// <param name="peerId">The id of the connected server.</param>
+    /// <param name="itemId">The item id on that server.</param>
+    /// <response code="204">Item hidden.</response>
+    /// <response code="404">Server not found.</response>
+    /// <returns>A <see cref="NoContentResult"/> or <see cref="NotFoundResult"/>.</returns>
+    [HttpPost("Peers/{peerId}/HiddenItems/{itemId}")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult HideItem([FromRoute, Required] Guid peerId, [FromRoute, Required] Guid itemId)
+        => _federationManager.SetHidden(peerId, itemId, true) ? NoContent() : NotFound();
+
+    /// <summary>
+    /// Shows a hidden movie, show or episode again. The next sync applies the change.
+    /// </summary>
+    /// <param name="peerId">The id of the connected server.</param>
+    /// <param name="itemId">The item id on that server.</param>
+    /// <response code="204">Item no longer hidden.</response>
+    /// <response code="404">Server not found.</response>
+    /// <returns>A <see cref="NoContentResult"/> or <see cref="NotFoundResult"/>.</returns>
+    [HttpDelete("Peers/{peerId}/HiddenItems/{itemId}")]
+    [Authorize(Policy = Policies.RequiresElevation)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult UnhideItem([FromRoute, Required] Guid peerId, [FromRoute, Required] Guid itemId)
+        => _federationManager.SetHidden(peerId, itemId, false) ? NoContent() : NotFound();
+
+    /// <summary>
+    /// Gets the connected server that an item comes from, and whether it can be reached.
+    /// </summary>
+    /// <param name="itemId">The item id on this server.</param>
+    /// <response code="200">Source returned.</response>
+    /// <response code="404">Item not found, or not from a connected server.</response>
+    /// <returns>The source.</returns>
+    [HttpGet("Items/{itemId}/Source")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<FederationItemSource>> GetItemSource([FromRoute, Required] Guid itemId)
+    {
+        var item = _libraryManager.GetItemById<BaseItem>(itemId, User.GetUserId());
+        return item is not null && await _federationManager.GetItemSourceAsync(item, HttpContext.RequestAborted).ConfigureAwait(false) is { } source
+            ? source
+            : NotFound();
+    }
+
+    /// <summary>
     /// Streams a file from a connected server. Used by this server and its encoder, authorized by the signature.
     /// </summary>
     /// <param name="peerId">The id of the connected server.</param>
@@ -149,7 +274,11 @@ public class FederationController : BaseJellyfinApiController
             Response.Headers[HeaderNames.ContentRange] = headers.ContentRange.ToString();
         }
 
-        var contentType = headers.ContentType?.ToString() ?? MediaTypeNames.Application.Octet;
+        // The other server must not be able to send a web page that runs with the login of this one
+        var contentType = headers.ContentType?.MediaType is { } type
+            && (type.StartsWith("video/", StringComparison.OrdinalIgnoreCase) || type.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
+                ? type
+                : MediaTypeNames.Application.Octet;
         if (HttpMethods.IsHead(Request.Method))
         {
             Response.ContentType = contentType;

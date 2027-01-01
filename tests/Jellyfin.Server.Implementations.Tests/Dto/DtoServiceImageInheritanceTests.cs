@@ -325,6 +325,7 @@ public class DtoServiceImageInheritanceTests
             mediaSourceManager.Object,
             new Lazy<ILiveTvManager>(() => liveTvManager.Object),
             trickplayManager.Object,
-            chapterManager.Object);
+            chapterManager.Object,
+            new Moq.Mock<MediaBrowser.Controller.Federation.IFederationManager>().Object);
     }
 }

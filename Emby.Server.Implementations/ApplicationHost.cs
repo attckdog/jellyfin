@@ -598,6 +598,7 @@ namespace Emby.Server.Implementations
 
             serviceCollection.AddSingleton<IMediaSourceManager, MediaSourceManager>();
             serviceCollection.AddSingleton<IFederationManager, FederationManager>();
+            serviceCollection.AddSingleton<IMediaSegmentProvider, FederationSegmentProvider>();
 
             serviceCollection.AddSingleton<ISubtitleManager, SubtitleManager>();
             serviceCollection.AddSingleton<ILyricManager, LyricManager>();
