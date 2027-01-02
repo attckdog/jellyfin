@@ -19,6 +19,7 @@ using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Extensions;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dlna;
@@ -1952,7 +1953,7 @@ namespace MediaBrowser.Controller.MediaEncoding
             var alphaParam = enableAlpha ? ":alpha=1" : string.Empty;
             var sub2videoParam = enableSub2video ? ":sub2video=1" : string.Empty;
 
-            var fontPath = _pathManager.GetAttachmentFolderPath(state.MediaSource.Id);
+            var fontPath = _pathManager.GetAttachmentFolderPath(FederationMediaSource.GetCacheId(state.MediaSource));
             var fontParam = fontPath is null
                 ? string.Empty
                 : string.Format(

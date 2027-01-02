@@ -133,6 +133,28 @@ public interface IFederationManager
     Task<byte[]?> GetTrickplayTileAsync(BaseItem item, int width, int index, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Chooses the server to play an item from. The choice stays the same while the item is played.
+    /// </summary>
+    /// <param name="url">The stream url of the item.</param>
+    /// <param name="isStart">Whether playback starts now, so that it is fine to choose again.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The other server, or <c>null</c> to play from the usual one.</returns>
+    Task<FederationRoute?> RouteAsync(string url, bool isStart, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reports that a chosen file cannot be played, so that another one is chosen.
+    /// </summary>
+    /// <param name="route">The route.</param>
+    void ReportFailure(FederationRoute route);
+
+    /// <summary>
+    /// Reports that an item is being played or was stopped, so that the choice of the server lasts exactly as long.
+    /// </summary>
+    /// <param name="url">The stream url of the item.</param>
+    /// <param name="isEnded">Whether nobody plays it anymore.</param>
+    void ReportPlayback(string? url, bool isEnded);
+
+    /// <summary>
     /// Opens the original file of a remote item.
     /// </summary>
     /// <param name="peerId">The peer id.</param>

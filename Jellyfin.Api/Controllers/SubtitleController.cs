@@ -18,6 +18,7 @@ using MediaBrowser.Common.Api;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Providers;
@@ -466,6 +467,12 @@ public class SubtitleController : BaseJellyfinApiController
         var idString = id.ToString("N", CultureInfo.InvariantCulture);
         var mediaSource = _mediaSourceManager.GetStaticMediaSources(item, false)
             .FirstOrDefault(i => string.Equals(i.Id, mediaSourceId ?? idString, StringComparison.OrdinalIgnoreCase));
+        if (mediaSource is not null && FederationMediaSource.IsFederated(mediaSource))
+        {
+            // It may be played from another server, whose file has other subtitles
+            var playbackSources = await _mediaSourceManager.GetPlaybackMediaSources(item, null!, false, false, CancellationToken.None).ConfigureAwait(false);
+            mediaSource = playbackSources.FirstOrDefault(i => string.Equals(i.Id, mediaSource.Id, StringComparison.OrdinalIgnoreCase));
+        }
 
         var subtitleStream = mediaSource?.MediaStreams
             .FirstOrDefault(i => i.Type == MediaStreamType.Subtitle && i.Index == index);

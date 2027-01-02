@@ -59,6 +59,7 @@ namespace Emby.Server.Implementations.Library
         private readonly IDirectoryService _directoryService;
         private readonly IMediaStreamRepository _mediaStreamRepository;
         private readonly IMediaAttachmentRepository _mediaAttachmentRepository;
+        private readonly IFederationManager _federationManager;
         private readonly ConcurrentDictionary<string, ILiveStream> _openStreams = new ConcurrentDictionary<string, ILiveStream>(StringComparer.OrdinalIgnoreCase);
         private readonly AsyncNonKeyedLocker _liveStreamLocker = new(1);
         private readonly JsonSerializerOptions _jsonOptions = JsonDefaults.Options;
@@ -78,7 +79,8 @@ namespace Emby.Server.Implementations.Library
             IMediaEncoder mediaEncoder,
             IDirectoryService directoryService,
             IMediaStreamRepository mediaStreamRepository,
-            IMediaAttachmentRepository mediaAttachmentRepository)
+            IMediaAttachmentRepository mediaAttachmentRepository,
+            IFederationManager federationManager)
         {
             _appHost = appHost;
             _itemRepo = itemRepo;
@@ -93,6 +95,7 @@ namespace Emby.Server.Implementations.Library
             _directoryService = directoryService;
             _mediaStreamRepository = mediaStreamRepository;
             _mediaAttachmentRepository = mediaAttachmentRepository;
+            _federationManager = federationManager;
         }
 
         public void AddParts(IEnumerable<IMediaSourceProvider> providers)
@@ -185,7 +188,8 @@ namespace Emby.Server.Implementations.Library
             if (allowMediaProbe && mediaSources[0].Type != MediaSourceType.Placeholder
                 && ((item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) && !FederationMediaSource.IsFederated(mediaSources[0]))
                     || (item.MediaType == MediaType.Video && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Video))
-                    || (item.MediaType == MediaType.Audio && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Audio))))
+                    || (item.MediaType == MediaType.Audio && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Audio)))
+                && await CanProbe(mediaSources[0], user, cancellationToken).ConfigureAwait(false))
             {
                 await item.RefreshMetadata(
                     new MetadataRefreshOptions(_directoryService)
@@ -198,6 +202,8 @@ namespace Emby.Server.Implementations.Library
                 mediaSources = GetStaticMediaSources(item, enablePathSubstitution, user);
                 ResolveSymlinkPaths(mediaSources, enablePathSubstitution);
             }
+
+            await ApplyRoutes(item, mediaSources, user, cancellationToken).ConfigureAwait(false);
 
             var dynamicMediaSources = await GetDynamicMediaSources(item, cancellationToken).ConfigureAwait(false);
 
@@ -236,6 +242,60 @@ namespace Emby.Server.Implementations.Library
                 : item.Id;
 
             return SortMediaSources(list, preferredId).ToArray();
+        }
+
+        /// <summary>
+        /// Checks that an item does not have to wait for its offline server, although it can be played from another one.
+        /// </summary>
+        private async Task<bool> CanProbe(MediaSourceInfo source, User user, CancellationToken cancellationToken)
+            => !FederationMediaSource.IsFederated(source)
+                || await _federationManager.RouteAsync(source.Path, user is not null, cancellationToken).ConfigureAwait(false) is not { IsUsualServerOnline: false };
+
+        /// <summary>
+        /// Replaces files of connected servers with the copy of another server, if that is the better choice right now.
+        /// </summary>
+        private async Task ApplyRoutes(BaseItem item, IReadOnlyList<MediaSourceInfo> sources, User user, CancellationToken cancellationToken)
+        {
+            foreach (var source in sources.Where(FederationMediaSource.IsFederated))
+            {
+                // Only the request that starts playback knows the user
+                while (await _federationManager.RouteAsync(source.Path, user is not null, cancellationToken).ConfigureAwait(false) is { } route)
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                    try
+                    {
+                        // The formats end up in the arguments of the encoder, so do not trust what the other server says about them
+                        route.MediaInfo ??= await _mediaEncoder.GetMediaInfo(
+                            new MediaInfoRequest
+                            {
+                                MediaSource = new MediaSourceInfo { Path = route.Url, Protocol = MediaProtocol.Http },
+                                MediaType = DlnaProfileType.Video,
+                                ExtractChapters = false
+                            },
+                            timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning(ex, "Could not play {Item} from {Server}", item.Name, route.ServerName);
+                        _federationManager.ReportFailure(route);
+                        continue;
+                    }
+
+                    FederationMediaSource.UseRoute(source, route, route.MediaInfo);
+                    foreach (var stream in source.MediaStreams)
+                    {
+                        stream.SupportsExternalStream = StreamSupportsExternalStream(stream);
+                    }
+
+                    if (user is not null)
+                    {
+                        SetDefaultAudioAndSubtitleStreamIndices(item, source, user);
+                    }
+
+                    break;
+                }
+            }
         }
 
         /// <inheritdoc />>

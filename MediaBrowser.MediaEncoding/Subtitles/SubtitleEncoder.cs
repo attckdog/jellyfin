@@ -19,6 +19,7 @@ using MediaBrowser.Common.Extensions;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
@@ -975,7 +976,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
 
         private string? GetSubtitleCachePath(MediaSourceInfo mediaSource, int subtitleStreamIndex, string outputSubtitleExtension)
         {
-            return _pathManager.GetSubtitlePath(mediaSource.Id, subtitleStreamIndex, outputSubtitleExtension);
+            return _pathManager.GetSubtitlePath(FederationMediaSource.GetCacheId(mediaSource), subtitleStreamIndex, outputSubtitleExtension);
         }
 
         /// <inheritdoc />

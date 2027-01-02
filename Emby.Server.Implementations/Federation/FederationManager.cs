@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -48,6 +49,12 @@ public sealed class FederationManager : IFederationManager, IDisposable
     private const int MaxDownloadBytes = 10 * 1024 * 1024;
     private static readonly TimeSpan _downloadTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan _statusTimeout = TimeSpan.FromSeconds(5);
+    // One start asks several times
+    private static readonly TimeSpan _routeCheckLifetime = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan _endedRouteLifetime = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan _unreachableLifetime = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan _routeLifetime = TimeSpan.FromHours(6);
+    private static readonly TimeSpan _failedFileDelay = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan _statusLifetime = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan _offlineDelay = TimeSpan.FromMinutes(5);
     private static readonly string[] _matchProviders = ["Imdb", "Tmdb", "Tvdb", "AniDB", "AniList"];
@@ -63,9 +70,15 @@ public sealed class FederationManager : IFederationManager, IDisposable
     private readonly Lock _reportLock = new();
     private readonly ConcurrentDictionary<Guid, Dictionary<Guid, SharedTrickplay>> _trickplay = new();
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, bool>> _loadedSegments = new();
+    private readonly ConcurrentDictionary<Guid, PeerLoad> _loads = new();
+    private readonly ConcurrentDictionary<(Guid PeerId, Guid FileId), ActiveRoute> _routes = new();
+    private readonly ConcurrentDictionary<(Guid PeerId, Guid FileId), DateTime> _failedFiles = new();
+    private readonly ConcurrentDictionary<(Guid PeerId, Guid FileId), SemaphoreSlim> _routeLocks = new();
+    private readonly Lock _copiesLock = new();
     private readonly ConcurrentDictionary<Guid, DateTime> _offlineUntil = new();
     private readonly ConcurrentDictionary<Guid, (bool IsOnline, DateTime Expires)> _status = new();
     private FederationState? _state;
+    private volatile CopyIndex? _copies;
     private Guid? _syncingPeerId;
 
     /// <summary>
@@ -208,6 +221,8 @@ public sealed class FederationManager : IFederationManager, IDisposable
 
             _loadedSegments.TryRemove(peerId, out _);
             _trickplay.TryRemove(peerId, out _);
+            MarkOffline(peerId);
+            ClearCopies();
             RemoveStaleItems(root);
         }
         finally
@@ -285,7 +300,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                     error = isLoginExpired ? "The login is no longer valid." : ex.Message;
 
                     // Otherwise the next peers would add what this one still provides
-                    AddKnown(known, LoadJson<List<string>>(GetKeysPath(peer.Id)) ?? [], peer.Name);
+                    AddKnown(known, LoadKnown(peer.Id), peer);
                 }
 
                 if (error is not null && !string.Equals(accessToken, peer.AccessToken, StringComparison.Ordinal))
@@ -513,15 +528,25 @@ public sealed class FederationManager : IFederationManager, IDisposable
     /// <inheritdoc />
     public async Task<FederationItemSource?> GetItemSourceAsync(BaseItem item, CancellationToken cancellationToken)
     {
-        if (!FederationMediaSource.TryGetRemoteId(item, out var peerId, out _) || FindPeer(peerId) is not { } peer)
+        if (!FederationMediaSource.TryGetRemoteId(item, out var peerId, out var remoteId) || FindPeer(peerId) is not { } peer)
         {
             return null;
         }
 
-        if (!_status.TryGetValue(peerId, out var status) || status.Expires < DateTime.UtcNow)
+        // The file has another id than the item if the peer has several versions
+        var fileId = item is Video video && FederationMediaSource.TryParseUrl(video.ShortcutPath, out _, out var id) ? id : remoteId;
+        var backups = GetCopies().ByPrimary.GetValueOrDefault((peerId, fileId))?.Select(i => FindPeer(i.PeerId)).OfType<FederationPeer>().DistinctBy(i => i.Id) ?? [];
+        var sources = await Task.WhenAll(backups.Prepend(peer).Select(i => GetSourceAsync(i, cancellationToken))).ConfigureAwait(false);
+        sources[0].Backups = sources[1..];
+        return sources[0];
+    }
+
+    private async Task<FederationItemSource> GetSourceAsync(FederationPeer peer, CancellationToken cancellationToken)
+    {
+        if (!_status.TryGetValue(peer.Id, out var status) || status.Expires < DateTime.UtcNow)
         {
             status = (await PingAsync(peer, cancellationToken).ConfigureAwait(false), DateTime.UtcNow + _statusLifetime);
-            _status[peerId] = status;
+            _status[peer.Id] = status;
         }
 
         return new FederationItemSource { ServerName = peer.Name, IsOnline = status.IsOnline };
@@ -571,34 +596,384 @@ public sealed class FederationManager : IFederationManager, IDisposable
     /// <inheritdoc />
     public async Task<HttpResponseMessage?> OpenStreamAsync(Guid peerId, Guid itemId, string signature, HttpMethod method, string? range, CancellationToken cancellationToken)
     {
-        FederationPeer? peer;
         string expected;
         lock (_stateLock)
         {
-            var state = LoadState();
-            peer = state.Peers.Find(i => i.Id.Equals(peerId));
-            expected = Sign(state, peerId, itemId);
+            expected = Sign(LoadState(), peerId, itemId);
         }
 
-        if (peer is null
-            || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(signature ?? string.Empty)))
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(signature ?? string.Empty)))
         {
             return null;
         }
 
-        using var request = CreateRequest(peer, method, string.Format(CultureInfo.InvariantCulture, "/Videos/{0:N}/stream?static=true", itemId));
+        // The same file of another peer can take over at any time, even in the middle of a video
+        var targets = new[] { (PeerId: peerId, FileId: itemId) }
+            .Concat(GetIdenticalFiles(peerId, itemId))
+            .Select(i => (Peer: FindPeer(i.PeerId), i.FileId))
+            .Where(i => i.Peer is not null)
+            .OrderBy(i => IsKnownOffline(i.Peer!.Id))
+            .ToList();
+        for (var i = 0; i < targets.Count; i++)
+        {
+            var isLast = i == targets.Count - 1;
+            var (peer, fileId) = targets[i];
+            try
+            {
+                var response = await OpenFileAsync(peer!, fileId, method, range, isLast, cancellationToken).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode || response.StatusCode is HttpStatusCode.RequestedRangeNotSatisfiable)
+                {
+                    return response;
+                }
+
+                if (isLast)
+                {
+                    RemoveRoutes(peerId, itemId);
+                    return response;
+                }
+
+                response.Dispose();
+            }
+            catch (Exception ex) when (ex is HttpRequestException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+            {
+                MarkOffline(peer!.Id);
+                if (isLast)
+                {
+                    RemoveRoutes(peerId, itemId);
+                    throw ex as HttpRequestException ?? new HttpRequestException("The server did not answer.", ex);
+                }
+
+                _logger.LogInformation(ex, "{Peer} does not answer, trying the same file of another server", peer.Name);
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<HttpResponseMessage> OpenFileAsync(FederationPeer peer, Guid fileId, HttpMethod method, string? range, bool isLast, CancellationToken cancellationToken)
+    {
+        using var request = CreateRequest(peer, method, string.Format(CultureInfo.InvariantCulture, "/Videos/{0:N}/stream?static=true", fileId));
         if (!string.IsNullOrEmpty(range) && RangeHeaderValue.TryParse(range, out var parsedRange))
         {
             request.Headers.Range = parsedRange;
         }
 
-        return await CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        // Only limits the time until the headers arrive
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (!isLast)
+        {
+            timeout.CancelAfter(_statusTimeout);
+        }
+
+        var response = await CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+        if (response.IsSuccessStatusCode && method == HttpMethod.Get)
+        {
+            var headers = response.Content.Headers;
+            var content = new StreamContent(new MeasuredStream(
+                await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false),
+                _loads.GetOrAdd(peer.Id, _ => new PeerLoad())));
+            foreach (var (name, values) in headers)
+            {
+                content.Headers.TryAddWithoutValidation(name, values);
+            }
+
+            response.Content = content;
+        }
+
+        return response;
+    }
+
+    /// <inheritdoc />
+    public async Task<FederationRoute?> RouteAsync(string url, bool isStart, CancellationToken cancellationToken)
+    {
+        if (!FederationMediaSource.TryParseUrl(url, out var peerId, out var fileId)
+            || !GetCopies().ByPrimary.TryGetValue((peerId, fileId), out var copies))
+        {
+            return null;
+        }
+
+        var key = (peerId, fileId);
+        if (GetCurrentRoute(key, copies) is { } current && !NeedsCheck(current, isStart))
+        {
+            return current.Route;
+        }
+
+        // Only for this item, so that a slow server does not delay the others
+        var routeLock = _routeLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        await routeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var primary = copies[0].Copy.Primary;
+            if (GetCurrentRoute(key, copies) is { } existing)
+            {
+                if (!NeedsCheck(existing, isStart))
+                {
+                    return existing.Route;
+                }
+
+                // Somebody else may be watching, so only choose again if the server is gone
+                if (!IsKnownOffline(existing.PeerId)
+                    && await GetCandidateAsync(existing.PeerId, existing.File, false, false, cancellationToken).ConfigureAwait(false) is not null)
+                {
+                    existing.CheckedUtc = DateTime.UtcNow;
+                    return existing.Route;
+                }
+            }
+
+            var files = copies
+                .Select(i => (i.PeerId, i.Copy.File, IsPrimary: false))
+                .Prepend((PeerId: peerId, File: primary, IsPrimary: true))
+                .Where(i => !_failedFiles.TryGetValue((i.PeerId, i.File.Id), out var until) || until < DateTime.UtcNow)
+                .ToList();
+
+            // Waiting for a server that was offline a moment ago is only useful if there is no other
+            var online = files.Where(i => !IsKnownOffline(i.PeerId)).ToList();
+            var results = await Task.WhenAll((online.Count > 0 ? online : files)
+                .Select(i => GetCandidateAsync(i.PeerId, i.File, i.IsPrimary, i.IsPrimary || i.File.IsSameCut(primary), cancellationToken))).ConfigureAwait(false);
+            var candidates = results.OfType<RouteCandidate>().ToList();
+
+            // Without a start the player may already be in the middle of the usual file
+            var best = (isStart ? null : candidates.Find(i => i.IsPrimary)) ?? RouteCandidate.Pick(candidates);
+            if (best is null || FindPeer(best.PeerId) is not { } peer)
+            {
+                _routes[key] = new ActiveRoute(peerId, primary, null, true) { ExpiresUtc = DateTime.UtcNow + _unreachableLifetime };
+                return null;
+            }
+
+            var route = best.IsPrimary
+                ? null
+                : new FederationRoute
+                {
+                    ServerName = peer.Name,
+                    Url = CreateStreamUrl(best.PeerId, best.FileId, best.Version) + FederationMediaSource.BackupMarker,
+                    IsSameCut = best.IsSameCut,
+                    IsUsualServerOnline = candidates.Exists(i => i.IsPrimary)
+                };
+            var file = files.Find(i => i.PeerId.Equals(best.PeerId) && i.File.Id.Equals(best.FileId)).File;
+            _routes[key] = new ActiveRoute(best.PeerId, file, route, false);
+            _logger.LogInformation("Playing {File} of {Count} available copies from {Peer}", best.FileId, candidates.Count, peer.Name);
+            return route;
+        }
+        finally
+        {
+            routeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public void ReportFailure(FederationRoute route)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        if (FederationMediaSource.TryParseUrl(route.Url, out var peerId, out var fileId))
+        {
+            _failedFiles[(peerId, fileId)] = DateTime.UtcNow + _failedFileDelay;
+            RemoveRoutes(peerId, fileId);
+        }
+    }
+
+    /// <inheritdoc />
+    public void ReportPlayback(string? url, bool isEnded)
+    {
+        if (FederationMediaSource.TryParseUrl(url, out var peerId, out var fileId)
+            && _routes.TryGetValue((peerId, fileId), out var route)
+            && !route.IsUnreachable)
+        {
+            // Some players stop and start again to change the track
+            route.ExpiresUtc = DateTime.UtcNow + (isEnded ? _endedRouteLifetime : _routeLifetime);
+        }
+    }
+
+    private ActiveRoute? GetCurrentRoute((Guid PeerId, Guid FileId) key, List<(Guid PeerId, BackupCopy Copy)> copies)
+    {
+        // The copy may have been hidden or removed in the meantime
+        if (!_routes.TryGetValue(key, out var route)
+            || route.ExpiresUtc < DateTime.UtcNow
+            || (route.Route is not null && !copies.Exists(i => i.PeerId.Equals(route.PeerId) && i.Copy.File.Id.Equals(route.File.Id))))
+        {
+            return null;
+        }
+
+        if (!route.IsUnreachable)
+        {
+            route.ExpiresUtc = DateTime.UtcNow + _routeLifetime;
+        }
+
+        return route;
+    }
+
+    private bool NeedsCheck(ActiveRoute route, bool isStart)
+        => isStart
+            && !route.IsUnreachable
+            && (IsKnownOffline(route.PeerId) || DateTime.UtcNow - route.CheckedUtc > _routeCheckLifetime)
+            && _loads.GetValueOrDefault(route.PeerId)?.IsDelivering != true;
+
+    private void RemoveRoutes(Guid peerId, Guid fileId)
+    {
+        foreach (var entry in _routes.Where(i => i.Value.PeerId.Equals(peerId) && i.Value.File.Id.Equals(fileId)))
+        {
+            _routes.TryRemove(entry);
+        }
+    }
+
+    private async Task<RouteCandidate?> GetCandidateAsync(Guid peerId, SharedFile file, bool isPrimary, bool isSameCut, CancellationToken cancellationToken)
+    {
+        if (FindPeer(peerId) is not { } peer)
+        {
+            return null;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_statusTimeout);
+        var start = Stopwatch.GetTimestamp();
+        try
+        {
+            // This also checks that the login is valid and that the file still exists
+            using var request = CreateRequest(
+                peer,
+                HttpMethod.Get,
+                string.Format(CultureInfo.InvariantCulture, "/Items/{0:N}?userId={1:N}&fields=MediaSources", file.Id, peer.UserId));
+            using var response = await CreateClient().SendAsync(request, timeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var item = await response.Content.ReadFromJsonAsync<BaseItemDto>(JsonDefaults.Options, timeout.Token).ConfigureAwait(false);
+            var source = item?.MediaSources?.FirstOrDefault(i => Guid.TryParse(i?.Id, out var id) && id.Equals(file.Id));
+            if (source is null)
+            {
+                return null;
+            }
+
+            var load = _loads.GetValueOrDefault(peerId);
+            return new RouteCandidate
+            {
+                PeerId = peerId,
+                FileId = file.Id,
+                Version = source.ETag,
+                IsPrimary = isPrimary,
+                IsSameCut = isSameCut,
+                Width = source.MediaStreams?.FirstOrDefault(i => i?.Type == MediaStreamType.Video)?.Width ?? 0,
+                BitsPerSecond = source.Bitrate ?? 0,
+                ActiveStreams = load?.ActiveStreams ?? 0,
+                BytesPerSecond = load?.BytesPerSecond,
+                Latency = Stopwatch.GetElapsedTime(start)
+            };
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Whatever a server answers, it must not prevent playing from another one
+            _logger.LogDebug(ex, "{Peer} cannot be used to play {File}", peer.Name, file.Id);
+            if (ex is HttpRequestException or OperationCanceledException)
+            {
+                MarkOffline(peerId);
+            }
+
+            return null;
+        }
+    }
+
+    private bool IsKnownOffline(Guid peerId) => _status.TryGetValue(peerId, out var status) && !status.IsOnline && status.Expires > DateTime.UtcNow;
+
+    private void MarkOffline(Guid peerId) => _status[peerId] = (false, DateTime.UtcNow + _statusLifetime);
+
+    private IEnumerable<(Guid PeerId, Guid FileId)> GetIdenticalFiles(Guid peerId, Guid fileId)
+    {
+        var copies = GetCopies();
+        if (!copies.ByPrimary.TryGetValue(copies.PrimaryByFile.GetValueOrDefault((peerId, fileId), (peerId, fileId)), out var group))
+        {
+            return [];
+        }
+
+        var files = group
+            .Select(i => (i.PeerId, i.Copy.File))
+            .Prepend((PeerId: group[0].Copy.PrimaryPeerId, File: group[0].Copy.Primary))
+            .ToList();
+        var current = files.Find(i => i.PeerId.Equals(peerId) && i.File.Id.Equals(fileId)).File;
+        return current is null
+            ? []
+            : files.Where(i => !i.PeerId.Equals(peerId) && i.File.IsIdentical(current)).Select(i => (i.PeerId, i.File.Id));
+    }
+
+    private CopyIndex GetCopies()
+    {
+        if (_copies is { } existing)
+        {
+            return existing;
+        }
+
+        lock (_copiesLock)
+        {
+            if (_copies is { } other)
+            {
+                return other;
+            }
+
+            List<Guid> peers;
+            lock (_stateLock)
+            {
+                peers = LoadState().Peers.ConvertAll(i => i.Id);
+            }
+
+            var index = new CopyIndex([], []);
+            foreach (var peerId in peers)
+            {
+                foreach (var copy in LoadJson<List<BackupCopy>>(GetCopiesPath(peerId)) ?? [])
+                {
+                    var key = (copy.PrimaryPeerId, copy.Primary.Id);
+                    if (!index.ByPrimary.TryGetValue(key, out var group))
+                    {
+                        index.ByPrimary[key] = group = [];
+                    }
+
+                    group.Add((peerId, copy));
+                    index.PrimaryByFile[(peerId, copy.File.Id)] = key;
+                }
+            }
+
+            _copies = index;
+            return index;
+        }
+    }
+
+    private void ClearCopies()
+    {
+        lock (_copiesLock)
+        {
+            _copies = null;
+        }
+    }
+
+    private string GetCopiesPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "copies.json");
+
+    private string CreateStreamUrl(Guid peerId, Guid fileId, string? version)
+    {
+        string signature;
+        lock (_stateLock)
+        {
+            signature = Sign(LoadState(), peerId, fileId);
+        }
+
+        // The version makes the scanner notice when the file was replaced on the peer
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "{0}{1}{2:N}/{3:N}?signature={4}&v={5}",
+            _appHost.GetApiUrlForLocalAccess(allowHttps: false),
+            FederationMediaSource.StreamRoute,
+            peerId,
+            fileId,
+            signature,
+            Uri.EscapeDataString(version ?? string.Empty));
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
         _syncLock.Dispose();
+        foreach (var routeLock in _routeLocks.Values)
+        {
+            routeLock.Dispose();
+        }
     }
 
     private static bool IsBelow(string? path, string root)
@@ -639,11 +1014,11 @@ public sealed class FederationManager : IFederationManager, IDisposable
         return null;
     }
 
-    private static void AddKnown(Dictionary<string, KnownCopy> known, IEnumerable<string> keys, string server)
+    private static void AddKnown(Dictionary<string, KnownCopy> known, Dictionary<string, SharedFile> files, FederationPeer peer)
     {
-        foreach (var key in keys)
+        foreach (var (key, file) in files)
         {
-            known.TryAdd(key, new KnownCopy(null, server));
+            known.TryAdd(key, new KnownCopy(null, peer.Name, peer.Id, file));
         }
     }
 
@@ -658,6 +1033,31 @@ public sealed class FederationManager : IFederationManager, IDisposable
         ParentIndexNumber = item.ParentIndexNumber,
         IndexNumber = item.IndexNumber
     };
+
+    private static Guid GetFileId(BaseItemDto item, MediaSourceInfo? source) => Guid.TryParse(source?.Id, out var id) ? id : item.Id;
+
+    private static SharedFile GetFile(BaseItemDto item)
+    {
+        var source = FederationMirror.GetMainSource(item);
+        return new SharedFile(GetFileId(item, source), source?.Size ?? 0, source?.RunTimeTicks ?? item.RunTimeTicks ?? 0);
+    }
+
+    private static void AddFile(Dictionary<string, SharedFile> files, List<string> keys, BaseItemDto item)
+    {
+        var file = GetFile(item);
+        foreach (var key in keys)
+        {
+            files.TryAdd(key, file);
+        }
+    }
+
+    private static void AddBackup(List<BackupCopy> backups, KnownCopy copy, BaseItemDto item)
+    {
+        if (copy.File is not null && !copy.File.Id.Equals(default))
+        {
+            backups.Add(new BackupCopy(copy.PeerId, copy.File, GetFile(item)));
+        }
+    }
 
     private static void SetKnown(FederationSyncItem entry, KnownCopy copy)
     {
@@ -713,32 +1113,12 @@ public sealed class FederationManager : IFederationManager, IDisposable
         SaveTrickplay(peer.Id, [.. movies, .. episodes]);
         var hidden = peer.HiddenItemIds.ToHashSet();
 
-        var localUrl = _appHost.GetApiUrlForLocalAccess(allowHttps: false);
-        string GetStreamUrl(BaseItemDto item, MediaSourceInfo? source)
-        {
-            var id = Guid.TryParse(source?.Id, out var sourceId) ? sourceId : item.Id;
-            string signature;
-            lock (_stateLock)
-            {
-                signature = Sign(LoadState(), peer.Id, id);
-            }
-
-            // The version makes the scanner notice when the file was replaced on the peer
-            var version = source?.ETag ?? string.Empty;
-            return string.Format(
-                CultureInfo.InvariantCulture,
-                "{0}{1}{2:N}/{3:N}?signature={4}&v={5}",
-                localUrl,
-                FederationMediaSource.StreamRoute,
-                peer.Id,
-                id,
-                signature,
-                Uri.EscapeDataString(version));
-        }
+        string GetStreamUrl(BaseItemDto item, MediaSourceInfo? source) => CreateStreamUrl(peer.Id, GetFileId(item, source), source?.ETag);
 
         var mirror = new FederationMirror(GetPeerRoot(peer.Id), peer.Id, peer.Name, GetStreamUrl);
         mirrors.Add(mirror);
-        var added = new List<string>();
+        var added = new Dictionary<string, SharedFile>();
+        var backups = new List<BackupCopy>();
         var report = new List<FederationSyncItem>(movies.Count + episodes.Count);
 
         foreach (var movie in movies)
@@ -761,10 +1141,11 @@ public sealed class FederationManager : IFederationManager, IDisposable
             if (FindKnown(known, keys) is { } copy)
             {
                 SetKnown(entry, copy);
+                AddBackup(backups, copy, movie);
                 continue;
             }
 
-            added.AddRange(keys);
+            AddFile(added, keys, movie);
             var file = await mirror.AddMovieAsync(movie, cancellationToken).ConfigureAwait(false);
             entry.Path = file.Path;
             entry.IsNew = file.IsNew;
@@ -810,6 +1191,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
             if (FindKnown(known, keys) is { } copy)
             {
                 SetKnown(entry, copy);
+                AddBackup(backups, copy, episode);
                 continue;
             }
 
@@ -823,7 +1205,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
             {
                 entry.Path = file.Path;
                 entry.IsNew = file.IsNew;
-                added.AddRange(keys);
+                AddFile(added, keys, episode);
                 AddImage(mirror, peer, episode, ImageType.Primary, Path.ChangeExtension(file.Path, null) + "-thumb.jpg", "format=Jpg&maxWidth=640&quality=85");
                 AddSubtitles(mirror, peer, episode, FederationMirror.GetMainSource(episode), file.Path);
             }
@@ -851,8 +1233,10 @@ public sealed class FederationManager : IFederationManager, IDisposable
         mirror.Prune();
 
         // Later peers skip what this one provides
-        AddKnown(known, added, peer.Name);
-        SaveJson(GetKeysPath(peer.Id), added);
+        AddKnown(known, added, peer);
+        SaveJson(GetKnownPath(peer.Id), added);
+        SaveJson(GetCopiesPath(peer.Id), backups);
+        ClearCopies();
 
         return (mirror, report);
     }
@@ -1127,7 +1511,7 @@ public sealed class FederationManager : IFederationManager, IDisposable
                 continue;
             }
 
-            var copy = new KnownCopy(item.Path, null);
+            var copy = new KnownCopy(item.Path, null, default, null);
             if (item is Episode episode)
             {
                 if (!seriesIds.TryGetValue(episode.SeriesId, out var ids))
@@ -1196,7 +1580,19 @@ public sealed class FederationManager : IFederationManager, IDisposable
         History = peer.History
     };
 
-    private string GetKeysPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "keys.json");
+    private string GetKnownPath(Guid peerId) => Path.Combine(GetPeerRoot(peerId), "known.json");
+
+    private Dictionary<string, SharedFile> LoadKnown(Guid peerId)
+    {
+        if (LoadJson<Dictionary<string, SharedFile>>(GetKnownPath(peerId)) is { } files)
+        {
+            return files;
+        }
+
+        // Version 12.4-3 and older only stored the keys
+        var keys = LoadJson<List<string>>(Path.Combine(GetPeerRoot(peerId), "keys.json")) ?? [];
+        return keys.Distinct().ToDictionary(i => i, _ => new SharedFile(default, 0, 0));
+    }
 
     private T? LoadJson<T>(string path)
         where T : class
@@ -1276,7 +1672,26 @@ public sealed class FederationManager : IFederationManager, IDisposable
     /// <summary>
     /// A copy that makes the same item of a peer unnecessary: a local file, or an item of another peer.
     /// </summary>
-    private sealed record KnownCopy(string? Path, string? Server);
+    private sealed record KnownCopy(string? Path, string? Server, Guid PeerId, SharedFile? File);
+
+    private sealed record CopyIndex(
+        Dictionary<(Guid PeerId, Guid FileId), List<(Guid PeerId, BackupCopy Copy)>> ByPrimary,
+        Dictionary<(Guid PeerId, Guid FileId), (Guid PeerId, Guid FileId)> PrimaryByFile);
+
+    private sealed class ActiveRoute(Guid peerId, SharedFile file, FederationRoute? route, bool isUnreachable)
+    {
+        public Guid PeerId { get; } = peerId;
+
+        public SharedFile File { get; } = file;
+
+        public FederationRoute? Route { get; } = route;
+
+        public bool IsUnreachable { get; } = isUnreachable;
+
+        public DateTime CheckedUtc { get; set; } = DateTime.UtcNow;
+
+        public DateTime ExpiresUtc { get; set; } = DateTime.UtcNow + _routeLifetime;
+    }
 
     private sealed class CatalogShrunkException(int count)
         : Exception(string.Format(CultureInfo.InvariantCulture, "Titles that suddenly disappeared from the server: {0}. If they are still gone at the next sync, they are removed here as well.", count));

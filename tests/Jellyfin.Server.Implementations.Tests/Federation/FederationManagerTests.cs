@@ -6,6 +6,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +23,7 @@ using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Activity;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaSegments;
 using MediaBrowser.Model.Querying;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -40,6 +43,8 @@ public sealed class FederationManagerTests : IDisposable
     private readonly Dictionary<string, Guid> _libraries = [];
     private Action? _onRequest;
     private bool _offline;
+    private string? _offlineHost;
+    private int _itemRequests;
     private int _peopleRequests;
     private bool _aliceRejectsLogin;
 
@@ -386,6 +391,161 @@ public sealed class FederationManagerTests : IDisposable
         Assert.Contains("Actor 2", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Route_ChoosesBetterCopyAndFallsBack()
+    {
+        var (primary, backup) = AddCopies(1280, 1920, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        var url = Url(_alice, primary.Id);
+
+        var route = await manager.RouteAsync(url, true, CancellationToken.None);
+        Assert.NotNull(route);
+        Assert.Equal("Bob", route.ServerName);
+        Assert.True(route.IsSameCut);
+        Assert.Contains(backup.Id.ToString("N"), route.Url, StringComparison.Ordinal);
+
+        // Later requests of the same playback get the same answer without asking again
+        var requests = _itemRequests;
+        Assert.Same(route, await manager.RouteAsync(url, false, CancellationToken.None));
+        Assert.Equal(requests, _itemRequests);
+
+        manager.ReportFailure(route);
+        Assert.Null(await manager.RouteAsync(url, true, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Route_UsualServerIsOffline_UsesTheOther()
+    {
+        var (primary, _) = AddCopies(1920, 1280, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        Assert.Null(await manager.RouteAsync(Url(_alice, primary.Id), true, CancellationToken.None));
+
+        _offlineHost = "alice";
+        await Assert.ThrowsAsync<HttpRequestException>(() => OpenAsync(manager, _alice, primary.Id));
+        Assert.Equal("Bob", (await manager.RouteAsync(Url(_alice, primary.Id), true, CancellationToken.None))?.ServerName);
+
+        // An item without a copy is not affected
+        Assert.Null(await manager.RouteAsync(Url(_alice, Guid.NewGuid()), true, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Route_SomebodyElseStarts_KeepsServer()
+    {
+        var (primary, backup) = AddCopies(1280, 1920, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        var url = Url(_alice, primary.Id);
+        var route = await manager.RouteAsync(url, true, CancellationToken.None);
+        Assert.NotNull(route);
+
+        // The other copy is the better one now, but the first viewer is in the middle of this one
+        backup.MediaSources[0].MediaStreams[0].Width = 320;
+        manager.ReportPlayback(url, false);
+        Assert.Same(route, await manager.RouteAsync(url, true, CancellationToken.None));
+
+        // Another title of the same server fails
+        await Assert.ThrowsAsync<HttpRequestException>(async () =>
+        {
+            _offlineHost = "bob";
+            await OpenAsync(manager, _bob, Guid.NewGuid());
+        });
+        _offlineHost = null;
+        Assert.Same(route, await manager.RouteAsync(url, false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Route_NotAStart_PrefersUsualServer()
+    {
+        var (primary, _) = AddCopies(1280, 1920, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        Assert.Null(await manager.RouteAsync(Url(_alice, primary.Id), false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Route_BackupAnswersNonsense_UsesUsualServer()
+    {
+        var (primary, backup) = AddCopies(1280, 1920, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        backup.MediaSources = [null!];
+        Assert.Null(await manager.RouteAsync(Url(_alice, primary.Id), true, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Route_CopyIsGone_ChoosesAgain()
+    {
+        var (primary, _) = AddCopies(1280, 1920, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        var url = Url(_alice, primary.Id);
+        Assert.NotNull(await manager.RouteAsync(url, true, CancellationToken.None));
+        _catalog["bob/Movie"] = [Movie("Other", "3")];
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        Assert.Null(await manager.RouteAsync(url, false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task OpenStream_ServerDropsOut_ContinuesWithIdenticalFile()
+    {
+        var (primary, _) = AddCopies(1920, 1920, true);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        Assert.Equal("alice", await OpenAsync(manager, _alice, primary.Id));
+        _offlineHost = "alice";
+        Assert.Equal("bob", await OpenAsync(manager, _alice, primary.Id));
+    }
+
+    [Fact]
+    public async Task Sync_UsualServerOfflineDuringSync_KeepsBackup()
+    {
+        var (primary, _) = AddCopies(1920, 1280, false);
+        using var manager = CreateManager();
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        _offlineHost = "alice";
+        await manager.SyncAsync(new Progress<double>(), CancellationToken.None);
+        Assert.Equal(0, manager.GetPeers().Single(i => i.Id.Equals(_bob)).ItemCount);
+        Assert.Equal("Bob", (await manager.RouteAsync(Url(_alice, primary.Id), true, CancellationToken.None))?.ServerName);
+    }
+
+    private static string Url(Guid peerId, Guid fileId) => $"http://localhost{FederationMediaSource.StreamRoute}{peerId:N}/{fileId:N}?signature=a&v=b";
+
+    private (BaseItemDto Primary, BaseItemDto Backup) AddCopies(int primaryWidth, int backupWidth, bool isIdentical)
+    {
+        BaseItemDto Create(int width, long size)
+        {
+            var movie = Movie("Film", "2");
+            movie.MediaSources =
+            [
+                new MediaSourceInfo
+                {
+                    Id = movie.Id.ToString("N"),
+                    Size = size,
+                    RunTimeTicks = TimeSpan.FromHours(1).Ticks,
+                    MediaStreams = [new MediaStream { Type = MediaStreamType.Video, Width = width }]
+                }
+            ];
+            return movie;
+        }
+
+        var primary = Create(primaryWidth, 1000);
+        var backup = Create(backupWidth, isIdentical ? 1000 : 2000);
+        _catalog["alice/Movie"] = [primary];
+        _catalog["bob/Movie"] = [backup];
+        return (primary, backup);
+    }
+
+    private async Task<string> OpenAsync(FederationManager manager, Guid peerId, Guid fileId)
+    {
+        var state = JsonSerializer.Deserialize<FederationState>(await File.ReadAllBytesAsync(Path.Combine(_root, "federation.json")), JsonDefaults.Options)!;
+        var signature = Convert.ToHexStringLower(HMACSHA256.HashData(Convert.FromHexString(state.SigningKey), Encoding.UTF8.GetBytes($"{peerId:N}/{fileId:N}")));
+        using var response = await manager.OpenStreamAsync(peerId, fileId, signature, HttpMethod.Get, "bytes=5-", CancellationToken.None);
+        Assert.NotNull(response);
+        return await response.Content.ReadAsStringAsync();
+    }
+
     private static Dictionary<string, string> Ids(string provider, string id) => new() { [provider] = id };
 
     private static BaseItemDto Movie(string name, string tmdb)
@@ -424,7 +584,7 @@ public sealed class FederationManagerTests : IDisposable
                 return Task.FromResult(new HttpResponseMessage { Content = JsonContent.Create(new QueryResult<BaseItemDto>(views), options: JsonDefaults.Options) });
             }
 
-            if (owner._offline)
+            if (owner._offline || owner._offlineHost == request.RequestUri.Host)
             {
                 throw new HttpRequestException("Offline");
             }
@@ -432,6 +592,19 @@ public sealed class FederationManagerTests : IDisposable
             if (request.RequestUri.AbsolutePath.StartsWith("/MediaSegments/", StringComparison.Ordinal))
             {
                 return Task.FromResult(new HttpResponseMessage { Content = JsonContent.Create(new QueryResult<MediaSegmentDto>([]), options: JsonDefaults.Options) });
+            }
+
+            if (request.RequestUri.AbsolutePath.StartsWith("/Videos/", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage { Content = new StringContent(request.RequestUri.Host) });
+            }
+
+            if (request.RequestUri.AbsolutePath.StartsWith("/Items/", StringComparison.Ordinal))
+            {
+                owner._itemRequests++;
+                var id = Guid.Parse(request.RequestUri.Segments[^1]);
+                var item = owner._catalog.GetValueOrDefault(request.RequestUri.Host + "/Movie", []).First(i => i.Id.Equals(id));
+                return Task.FromResult(new HttpResponseMessage { Content = JsonContent.Create(item, options: JsonDefaults.Options) });
             }
 
             if (owner._aliceRejectsLogin && request.RequestUri!.Host == "alice")

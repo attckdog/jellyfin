@@ -11,6 +11,7 @@ using AsyncKeyedLock;
 using Jellyfin.Extensions;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Federation;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
@@ -127,7 +128,7 @@ namespace MediaBrowser.MediaEncoding.Attachments
 
             ArgumentException.ThrowIfNullOrEmpty(inputPath);
 
-            var outputFolder = _pathManager.GetAttachmentFolderPath(mediaSource.Id);
+            var outputFolder = _pathManager.GetAttachmentFolderPath(FederationMediaSource.GetCacheId(mediaSource));
             if (outputFolder is null)
             {
                 _logger.LogDebug("Skipping attachment extraction for input {InputFile}: MediaSource Id is not a GUID.", inputFile);
@@ -148,8 +149,8 @@ namespace MediaBrowser.MediaEncoding.Attachments
                     }
 
                     var indexName = attachment.Index.ToString(CultureInfo.InvariantCulture);
-                    var attachmentPath = _pathManager.GetAttachmentPath(mediaSource.Id, attachment.FileName ?? indexName)
-                                         ?? _pathManager.GetAttachmentPath(mediaSource.Id, indexName)!;
+                    var attachmentPath = _pathManager.GetAttachmentPath(FederationMediaSource.GetCacheId(mediaSource), attachment.FileName ?? indexName)
+                                         ?? _pathManager.GetAttachmentPath(FederationMediaSource.GetCacheId(mediaSource), indexName)!;
                     if (File.Exists(attachmentPath))
                     {
                         continue;
@@ -261,7 +262,7 @@ namespace MediaBrowser.MediaEncoding.Attachments
 
             ArgumentException.ThrowIfNullOrEmpty(inputPath);
 
-            var outputFolder = _pathManager.GetAttachmentFolderPath(mediaSource.Id);
+            var outputFolder = _pathManager.GetAttachmentFolderPath(FederationMediaSource.GetCacheId(mediaSource));
             if (outputFolder is null)
             {
                 _logger.LogDebug("Skipping attachment extraction for input {InputFile}: MediaSource Id is not a GUID.", inputFile);
@@ -379,7 +380,7 @@ namespace MediaBrowser.MediaEncoding.Attachments
             MediaAttachment mediaAttachment,
             CancellationToken cancellationToken)
         {
-            var attachmentFolderPath = _pathManager.GetAttachmentFolderPath(mediaSource.Id);
+            var attachmentFolderPath = _pathManager.GetAttachmentFolderPath(FederationMediaSource.GetCacheId(mediaSource));
             if (attachmentFolderPath is null)
             {
                 throw new ResourceNotFoundException($"MediaSource {mediaSource.Id} has no attachment cache (non-GUID Id, e.g. Live TV stream).");
@@ -388,8 +389,8 @@ namespace MediaBrowser.MediaEncoding.Attachments
             using (await _semaphoreLocks.LockAsync(attachmentFolderPath, cancellationToken).ConfigureAwait(false))
             {
                 var indexName = mediaAttachment.Index.ToString(CultureInfo.InvariantCulture);
-                var attachmentPath = _pathManager.GetAttachmentPath(mediaSource.Id, mediaAttachment.FileName ?? indexName)
-                                     ?? _pathManager.GetAttachmentPath(mediaSource.Id, indexName)!;
+                var attachmentPath = _pathManager.GetAttachmentPath(FederationMediaSource.GetCacheId(mediaSource), mediaAttachment.FileName ?? indexName)
+                                     ?? _pathManager.GetAttachmentPath(FederationMediaSource.GetCacheId(mediaSource), indexName)!;
                 if (!File.Exists(attachmentPath))
                 {
                     await ExtractAttachmentInternal(
